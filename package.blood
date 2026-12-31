@@ -1,0 +1,16 @@
+/// Pure Blood zero-allocation parser, SIMD streaming scanner, official `vercmp`
+/// comparator, package-relations/soname evaluator, and canonical writers for
+/// Arch Linux ALPM package metadata (`.PKGINFO` v1/v2, `.BUILDINFO` v1/v2,
+/// and `.SRCINFO` with split packages and architecture-specific overrides).
+///
+/// Semantic parity with the official Arch Linux ALPM Rust crates (`alpm-types`
+/// `0.14.0` / `0.13.0`, `alpm-pkginfo` `0.7.0`, `alpm-srcinfo` `0.7.0`,
+/// `alpm-buildinfo` `0.6.0`, `alpm-parsers` `0.4.3`) and `libalpm` `vercmp`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "alpm_pkg"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

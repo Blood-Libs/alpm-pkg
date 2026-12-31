@@ -1,0 +1,1159 @@
+/// Zero-allocation streaming scanner, owned DOM parser, split-package +
+/// architecture-specific inheritance resolver, and canonical writer for
+/// Arch Linux `.SRCINFO` files (`SRCINFO(5)`, parity with `alpm-srcinfo 0.7.0`).
+namespace alpm_pkg
+
+/// Section header kind in a `.SRCINFO` file (`pkgbase` or `pkgname`).
+@derive(Copy, Eq, Show)
+pub enum SrcInfoSectionKind {
+    PkgBase
+    PkgName
+}
+
+/// Zero-allocation byte-span view of a single `.SRCINFO` line.
+@derive(Eq, Show)
+pub struct SrcInfoLineSpan {
+    /// Base property key (e.g. `depends` in `depends_x86_64`).
+    pub base_key: Span
+    /// Optional architecture suffix (e.g. `x86_64` in `depends_x86_64`).
+    pub arch_suffix: Option<Span>
+    /// Full key span (e.g. `depends_x86_64`).
+    pub full_key: Span
+    /// Raw value span (may be empty for `pkgname` clear overrides like `\tdepends =`).
+    pub value: Span
+    /// `true` when line was indented with leading spaces/tabs (section body).
+    pub indented: bool
+}
+
+/// Split a `.SRCINFO` key into `(base_key, optional_arch_suffix)` with **0 heap allocs**.
+///
+/// Every architecture-specific `.SRCINFO` property base name contains no `'_'`,
+/// so the first `'_'` cleanly separates e.g. `depends_x86_64_v3` into
+/// `("depends", .Some("x86_64_v3"))`.
+@inline
+pub fn split_srcinfo_arch_key(data: [u8], key: Span) -> (Span, Option<Span>) fails { AlpmError } {
+    let us: u64 = std.bytes.find_byte(data, key.start, key.end, 0x5Fu8)
+    if us == key.end {
+        return (key, .None)
+    }
+    let base: Span = Span.new(key.start, us)
+    let arch_s: Span = Span.new(us + 1u64, key.end)
+    if base.is_empty() || arch_s.is_empty() {
+        fail .Syntax { kind: .InvalidArchSuffix, offset: key.start }
+    }
+    // Validate architecture suffix (must be a valid SystemArchitecture — not "any").
+    let tag: ArchTag = parse_arch_tag_span(data, arch_s) catch {
+        AlpmError.InvalidArchitecture { offset } => fail .Syntax { kind: .InvalidArchSuffix, offset: offset },
+        e => fail e,
+    }
+    if tag == .Any {
+        fail .Syntax { kind: .InvalidArchSuffix, offset: arch_s.start }
+    }
+    (base, .Some(arch_s))
+}
+
+/// Zero-allocation streaming iterator over `.SRCINFO` key-value lines.
+@derive(Copy, Eq, Show)
+pub struct SrcInfoLineIter {
+    pub pos: u64
+    pub end: u64
+}
+
+/// Construct a [[SrcInfoLineIter]] over `data`.
+@inline(always)
+pub fn SrcInfoLineIter.new(data: [u8]) -> SrcInfoLineIter {
+    SrcInfoLineIter { pos: 0u64, end: data.len() }
+}
+
+/// Yield the next `.SRCINFO` [[SrcInfoLineSpan]] with **0 heap allocations**.
+///
+/// Supports comments `#`, blank lines, tab/space indented properties,
+/// architecture-specific keys (`depends_x86_64`), and empty clear overrides
+/// (`\tdepends =` or `\tdepends = `).
+@inline
+pub fn SrcInfoLineIter.next(mut it: SrcInfoLineIter, data: [u8]) -> Option<SrcInfoLineSpan> fails { AlpmError } {
+    let lim: u64 = if it.end <= data.len() { it.end } else { data.len() }
+    while it.pos < lim {
+        let line_start: u64 = it.pos
+        let (line_end, next_p): (u64, u64) = scan_line_bounds(data, line_start, lim)
+        it.pos = next_p
+
+        let p: u64 = line_start
+        while p < line_end && (data[p] == 0x20u8 || data[p] == 0x09u8) {
+            p += 1u64
+        }
+        if p >= line_end {
+            continue
+        }
+        if data[p] == 0x23u8 {
+            continue
+        }
+        let indented: bool = p > line_start
+
+        let k_start: u64 = p
+        while p < line_end && data[p] != 0x20u8 && data[p] != 0x09u8 && data[p] != 0x3Du8 {
+            p += 1u64
+        }
+        let k_end: u64 = p
+        if k_end == k_start {
+            fail .Syntax { kind: .EmptyKey, offset: k_start }
+        }
+        // Expect ` = ` (or ` =` at EOL for empty clear overrides).
+        if p + 2u64 > line_end || data[p] != 0x20u8 || data[p + 1u64] != 0x3Du8 {
+            fail .Syntax { kind: .MissingDelimiter, offset: p }
+        }
+        let v_start: u64 = if p + 2u64 == line_end {
+            line_end
+        } else if data[p + 2u64] == 0x20u8 {
+            p + 3u64
+        } else {
+            fail .Syntax { kind: .MissingDelimiter, offset: p + 2u64 }
+        }
+
+        let full_key: Span = Span.new(k_start, k_end)
+        let (base_key, arch_suffix): (Span, Option<Span>) = split_srcinfo_arch_key(data, full_key)?
+        return .Some(SrcInfoLineSpan {
+            base_key: base_key,
+            arch_suffix: arch_suffix,
+            full_key: full_key,
+            value: Span.new(v_start, line_end),
+            indented: indented,
+        })
+    }
+    .None
+}
+
+/// Zero-allocation summary produced by [[scan_srcinfo_summary]].
+@derive(Eq, Show)
+pub struct SrcInfoSummary {
+    pub pkgbase: Span
+    pub pkgver: Span
+    pub pkgrel: PkgRelView
+    pub epoch: Option<u64>
+    pub package_count: u64
+    pub arch_specific_field_count: u64
+    pub total_field_count: u64
+}
+
+/// Scan and structurally validate a `.SRCINFO` file with **0 heap allocations**
+/// (`@budget(max_heap_allocs: 0)`).
+@inline
+pub fn scan_srcinfo_summary(data: [u8]) -> SrcInfoSummary fails { AlpmError } {
+    if !std.bytes.is_valid_utf8(data) {
+        fail .InvalidUtf8 { offset: 0u64 }
+    }
+    let has_base: bool = false
+    let in_pkg: bool = false
+    let pkgbase_span: Span = Span.empty(0u64)
+    let has_pkgver: bool = false
+    let pkgver_span: Span = Span.empty(0u64)
+    let has_pkgrel: bool = false
+    let pkgrel_val: PkgRelView = PkgRelView { major: 0u64, minor_val: 0u64, has_minor: false }
+    let epoch_val: Option<u64> = .None
+    let pkg_count: u64 = 0u64
+    let arch_field_count: u64 = 0u64
+    let total_fields: u64 = 0u64
+
+    let it: SrcInfoLineIter = SrcInfoLineIter.new(data)
+    while true {
+        let maybe_line: Option<SrcInfoLineSpan> = it.next(data)?
+        let .Some(ln) = maybe_line else { break }
+        let bk: [u8] = ln.base_key.slice(data)
+
+        if ln.arch_suffix.is_none() && std.bytes.eq(bk, "pkgbase") {
+            if has_base {
+                fail .Syntax { kind: .DuplicatePkgBase, offset: ln.full_key.start }
+            }
+            validate_name_span(data, ln.value)?
+            has_base = true
+            in_pkg = false
+            pkgbase_span = ln.value
+            total_fields += 1u64
+            continue
+        }
+        if !has_base {
+            fail .Syntax { kind: .MissingPkgBase, offset: ln.full_key.start }
+        }
+        if ln.arch_suffix.is_none() && std.bytes.eq(bk, "pkgname") {
+            validate_name_span(data, ln.value)?
+            in_pkg = true
+            pkg_count += 1u64
+            total_fields += 1u64
+            continue
+        }
+
+        total_fields += 1u64
+        if ln.arch_suffix.is_some() {
+            arch_field_count += 1u64
+        }
+        if !in_pkg && ln.arch_suffix.is_none() {
+            if std.bytes.eq(bk, "pkgver") {
+                if has_pkgver { fail .DuplicateField { offset: ln.full_key.start } }
+                let _ = parse_version_view_span(data, ln.value)?
+                has_pkgver = true
+                pkgver_span = ln.value
+            } else if std.bytes.eq(bk, "pkgrel") {
+                if has_pkgrel { fail .DuplicateField { offset: ln.full_key.start } }
+                pkgrel_val = parse_pkgrel_view_span(data, ln.value)?
+                has_pkgrel = true
+            } else if std.bytes.eq(bk, "epoch") {
+                if epoch_val.is_some() { fail .DuplicateField { offset: ln.full_key.start } }
+                epoch_val = .Some(parse_size_span(data, ln.value) catch {
+                    AlpmError.InvalidSize { offset } => fail .InvalidVersion { kind: .InvalidEpochChar, offset: offset },
+                    e => fail e,
+                })
+            }
+        }
+    }
+
+    if !has_base {
+        fail .Syntax { kind: .MissingPkgBase, offset: 0u64 }
+    }
+    if !has_pkgver || !has_pkgrel {
+        fail .MissingField { offset: 0u64 }
+    }
+    if pkg_count == 0u64 {
+        fail .Syntax { kind: .MissingPkgName, offset: 0u64 }
+    }
+    SrcInfoSummary {
+        pkgbase: pkgbase_span,
+        pkgver: pkgver_span,
+        pkgrel: pkgrel_val,
+        epoch: epoch_val,
+        package_count: pkg_count,
+        arch_specific_field_count: arch_field_count,
+        total_field_count: total_fields,
+    }
+}
+
+// =============================================================================
+// Owned `.SRCINFO` DOM, Split-Package Inheritance & Canonical Writer
+// =============================================================================
+
+/// Architecture-specific list properties (e.g. `depends_x86_64`, `source_aarch64`).
+@derive(Eq, Show)
+pub struct ArchPropGroup {
+    pub arch: str
+    pub depends: Vec<RelationOrSoname>
+    pub optdepends: Vec<OptionalDependency>
+    pub makedepends: Vec<PackageRelation>
+    pub checkdepends: Vec<PackageRelation>
+    pub provides: Vec<RelationOrSoname>
+    pub conflicts: Vec<PackageRelation>
+    pub replaces: Vec<PackageRelation>
+    pub sources: Vec<str>
+    pub sha256sums: Vec<str>
+    pub sha512sums: Vec<str>
+    pub b2sums: Vec<str>
+    pub md5sums: Vec<str>
+    pub sha1sums: Vec<str>
+    pub cksums: Vec<str>
+}
+
+priv fn ArchPropGroup.empty(arch: str) -> ArchPropGroup {
+    ArchPropGroup {
+        arch: arch.clone(),
+        depends: [],
+        optdepends: [],
+        makedepends: [],
+        checkdepends: [],
+        provides: [],
+        conflicts: [],
+        replaces: [],
+        sources: [],
+        sha256sums: [],
+        sha512sums: [],
+        b2sums: [],
+        md5sums: [],
+        sha1sums: [],
+        cksums: [],
+    }
+}
+
+/// Find or create an [[ArchPropGroup]] for `arch` inside `groups`, returning its index.
+priv fn find_or_add_arch_group(mut groups: Vec<ArchPropGroup>, arch: str) -> u64 {
+    let i: u64 = 0u64
+    while i < groups.len() {
+        if groups[i].arch == arch {
+            return i
+        }
+        i += 1u64
+    }
+    let idx: u64 = groups.len()
+    groups.push(move ArchPropGroup.empty(arch))
+    idx
+}
+
+/// `pkgbase` section of a `.SRCINFO` file.
+@derive(Eq, Show)
+pub struct SrcInfoBase {
+    pub name: str
+    pub pkgdesc: Option<str>
+    pub version: AlpmVersion
+    pub url: Option<str>
+    pub install: Option<str>
+    pub changelog: Option<str>
+    pub arch: Vec<Architecture>
+    pub groups: Vec<str>
+    pub licenses: Vec<str>
+    pub depends: Vec<RelationOrSoname>
+    pub optdepends: Vec<OptionalDependency>
+    pub makedepends: Vec<PackageRelation>
+    pub checkdepends: Vec<PackageRelation>
+    pub provides: Vec<RelationOrSoname>
+    pub conflicts: Vec<PackageRelation>
+    pub replaces: Vec<PackageRelation>
+    pub noextract: Vec<str>
+    pub options: Vec<str>
+    pub backups: Vec<str>
+    pub sources: Vec<str>
+    pub validpgpkeys: Vec<str>
+    pub sha256sums: Vec<str>
+    pub sha512sums: Vec<str>
+    pub b2sums: Vec<str>
+    pub md5sums: Vec<str>
+    pub sha1sums: Vec<str>
+    pub cksums: Vec<str>
+    pub arch_props: Vec<ArchPropGroup>
+}
+
+/// Override state for a field in a split-package `pkgname` section:
+/// - `.Inherit`: inherit from `pkgbase`
+/// - `.Clear`: explicitly cleared with `key = ` in the `pkgname` section
+/// - `.Set`: explicitly overridden by the values stored in the `pkgname` section
+@derive(Copy, Eq, Show)
+pub enum OverrideState {
+    Inherit
+    Clear
+    Set
+}
+
+/// One `pkgname` section inside a `.SRCINFO` file (with split-package overrides).
+@derive(Eq, Show)
+pub struct SrcInfoPackage {
+    pub name: str
+    pub pkgdesc_state: OverrideState
+    pub pkgdesc: Option<str>
+    pub url_state: OverrideState
+    pub url: Option<str>
+    pub install_state: OverrideState
+    pub install: Option<str>
+    pub changelog_state: OverrideState
+    pub changelog: Option<str>
+    pub arch_override: Option<Vec<Architecture>>
+    pub groups_state: OverrideState
+    pub groups: Vec<str>
+    pub licenses_state: OverrideState
+    pub licenses: Vec<str>
+    pub depends_state: OverrideState
+    pub depends: Vec<RelationOrSoname>
+    pub optdepends_state: OverrideState
+    pub optdepends: Vec<OptionalDependency>
+    pub provides_state: OverrideState
+    pub provides: Vec<RelationOrSoname>
+    pub conflicts_state: OverrideState
+    pub conflicts: Vec<PackageRelation>
+    pub replaces_state: OverrideState
+    pub replaces: Vec<PackageRelation>
+    pub options_state: OverrideState
+    pub options: Vec<str>
+    pub backups_state: OverrideState
+    pub backups: Vec<str>
+    pub arch_props: Vec<ArchPropGroup>
+}
+
+priv fn SrcInfoPackage.empty(name: str) -> SrcInfoPackage {
+    SrcInfoPackage {
+        name: name.clone(),
+        pkgdesc_state: .Inherit,
+        pkgdesc: .None,
+        url_state: .Inherit,
+        url: .None,
+        install_state: .Inherit,
+        install: .None,
+        changelog_state: .Inherit,
+        changelog: .None,
+        arch_override: .None,
+        groups_state: .Inherit,
+        groups: [],
+        licenses_state: .Inherit,
+        licenses: [],
+        depends_state: .Inherit,
+        depends: [],
+        optdepends_state: .Inherit,
+        optdepends: [],
+        provides_state: .Inherit,
+        provides: [],
+        conflicts_state: .Inherit,
+        conflicts: [],
+        replaces_state: .Inherit,
+        replaces: [],
+        options_state: .Inherit,
+        options: [],
+        backups_state: .Inherit,
+        backups: [],
+        arch_props: [],
+    }
+}
+
+/// Complete parsed `.SRCINFO` document (`pkgbase` + 1..N `pkgname` sections).
+@derive(Eq, Show)
+pub struct SrcInfo {
+    pub base: SrcInfoBase
+    pub packages: Vec<SrcInfoPackage>
+}
+
+/// Fully resolved metadata for one split package at a target architecture
+/// (combining `pkgbase`, `pkgname` overrides, and architecture-specific properties).
+@derive(Eq, Show)
+pub struct MergedSrcPackage {
+    pub name: str
+    pub pkgbase: str
+    pub version: AlpmVersion
+    pub arch: Architecture
+    pub pkgdesc: Option<str>
+    pub url: Option<str>
+    pub install: Option<str>
+    pub changelog: Option<str>
+    pub groups: Vec<str>
+    pub licenses: Vec<str>
+    pub depends: Vec<RelationOrSoname>
+    pub optdepends: Vec<OptionalDependency>
+    pub makedepends: Vec<PackageRelation>
+    pub checkdepends: Vec<PackageRelation>
+    pub provides: Vec<RelationOrSoname>
+    pub conflicts: Vec<PackageRelation>
+    pub replaces: Vec<PackageRelation>
+    pub options: Vec<str>
+    pub backups: Vec<str>
+    pub sources: Vec<str>
+    pub sha256sums: Vec<str>
+}
+
+/// Apply an architecture-specific property into `groups[idx]`.
+priv fn push_arch_prop(
+    mut groups: Vec<ArchPropGroup>,
+    arch: str,
+    bk: [u8],
+    move val: str,
+    offset: u64,
+    allow_sources: bool,
+) -> () fails { AlpmError } {
+    let idx: u64 = find_or_add_arch_group(mut groups, arch)
+    if std.bytes.eq(bk, "depends") {
+        if !val.is_empty() { groups[idx].depends.push(move RelationOrSoname.parse(val)?) }
+    } else if std.bytes.eq(bk, "optdepends") {
+        if !val.is_empty() { groups[idx].optdepends.push(move OptionalDependency.parse(val)?) }
+    } else if std.bytes.eq(bk, "provides") {
+        if !val.is_empty() { groups[idx].provides.push(move RelationOrSoname.parse(val)?) }
+    } else if std.bytes.eq(bk, "conflicts") {
+        if !val.is_empty() { groups[idx].conflicts.push(move PackageRelation.parse(val)?) }
+    } else if std.bytes.eq(bk, "replaces") {
+        if !val.is_empty() { groups[idx].replaces.push(move PackageRelation.parse(val)?) }
+    } else if allow_sources && std.bytes.eq(bk, "makedepends") {
+        if !val.is_empty() { groups[idx].makedepends.push(move PackageRelation.parse(val)?) }
+    } else if allow_sources && std.bytes.eq(bk, "checkdepends") {
+        if !val.is_empty() { groups[idx].checkdepends.push(move PackageRelation.parse(val)?) }
+    } else if allow_sources && std.bytes.eq(bk, "source") {
+        if !val.is_empty() { groups[idx].sources.push(move val) }
+    } else if allow_sources && std.bytes.eq(bk, "sha256sums") {
+        if !val.is_empty() { groups[idx].sha256sums.push(move val) }
+    } else if allow_sources && std.bytes.eq(bk, "sha512sums") {
+        if !val.is_empty() { groups[idx].sha512sums.push(move val) }
+    } else if allow_sources && std.bytes.eq(bk, "b2sums") {
+        if !val.is_empty() { groups[idx].b2sums.push(move val) }
+    } else if allow_sources && std.bytes.eq(bk, "md5sums") {
+        if !val.is_empty() { groups[idx].md5sums.push(move val) }
+    } else if allow_sources && std.bytes.eq(bk, "sha1sums") {
+        if !val.is_empty() { groups[idx].sha1sums.push(move val) }
+    } else if allow_sources && std.bytes.eq(bk, "cksums") {
+        if !val.is_empty() { groups[idx].cksums.push(move val) }
+    } else {
+        fail .UnknownField { offset: offset }
+    }
+}
+
+/// Parse an owned [[SrcInfo]] from UTF-8 bytes.
+pub fn SrcInfo.parse_bytes(data: [u8]) -> SrcInfo fails { AlpmError } {
+    if !std.bytes.is_valid_utf8(data) {
+        fail .InvalidUtf8 { offset: 0u64 }
+    }
+
+    let base_name: Option<str> = .None
+    let base_pkgdesc: Option<str> = .None
+    let base_pkgver: Option<str> = .None
+    let base_pkgrel: Option<PkgRelView> = .None
+    let base_epoch: Option<u64> = .None
+    let base_url: Option<str> = .None
+    let base_install: Option<str> = .None
+    let base_changelog: Option<str> = .None
+    let base_arch: Vec<Architecture> = []
+    let base_groups: Vec<str> = []
+    let base_licenses: Vec<str> = []
+    let base_depends: Vec<RelationOrSoname> = []
+    let base_optdepends: Vec<OptionalDependency> = []
+    let base_makedepends: Vec<PackageRelation> = []
+    let base_checkdepends: Vec<PackageRelation> = []
+    let base_provides: Vec<RelationOrSoname> = []
+    let base_conflicts: Vec<PackageRelation> = []
+    let base_replaces: Vec<PackageRelation> = []
+    let base_noextract: Vec<str> = []
+    let base_options: Vec<str> = []
+    let base_backups: Vec<str> = []
+    let base_sources: Vec<str> = []
+    let base_pgp: Vec<str> = []
+    let base_sha256: Vec<str> = []
+    let base_sha512: Vec<str> = []
+    let base_b2: Vec<str> = []
+    let base_md5: Vec<str> = []
+    let base_sha1: Vec<str> = []
+    let base_ck: Vec<str> = []
+    let base_arch_props: Vec<ArchPropGroup> = []
+
+    let packages: Vec<SrcInfoPackage> = []
+    let cur_pkg: Option<u64> = .None
+
+    let it: SrcInfoLineIter = SrcInfoLineIter.new(data)
+    while true {
+        let maybe_line: Option<SrcInfoLineSpan> = it.next(data)?
+        let .Some(ln) = maybe_line else { break }
+        let bk: [u8] = ln.base_key.slice(data)
+
+        if ln.arch_suffix.is_none() && std.bytes.eq(bk, "pkgbase") {
+            if base_name.is_some() {
+                fail .Syntax { kind: .DuplicatePkgBase, offset: ln.full_key.start }
+            }
+            validate_name_span(data, ln.value)?
+            base_name = .Some(span_to_str(data, ln.value)?)
+            cur_pkg = .None
+            continue
+        }
+        if base_name.is_none() {
+            fail .Syntax { kind: .MissingPkgBase, offset: ln.full_key.start }
+        }
+        if ln.arch_suffix.is_none() && std.bytes.eq(bk, "pkgname") {
+            validate_name_span(data, ln.value)?
+            let nm: str = span_to_str(data, ln.value)?
+            let idx: u64 = packages.len()
+            packages.push(move SrcInfoPackage.empty(nm))
+            cur_pkg = .Some(idx)
+            continue
+        }
+
+        let val: str = span_to_str(data, ln.value)?
+
+        if cur_pkg is .Some(pi) {
+            // Inside a `pkgname` split-package section.
+            if ln.arch_suffix is .Some(aspan) {
+                let arch_s: str = span_to_str(data, aspan)?
+                push_arch_prop(mut packages[pi].arch_props, arch_s, bk, move val, ln.full_key.start, false)?
+            } else if std.bytes.eq(bk, "pkgdesc") {
+                if val.is_empty() {
+                    packages[pi].pkgdesc_state = .Clear
+                    packages[pi].pkgdesc = .None
+                } else {
+                    packages[pi].pkgdesc_state = .Set
+                    packages[pi].pkgdesc = .Some(normalize_pkgdesc(ln.value.slice(data))?)
+                }
+            } else if std.bytes.eq(bk, "url") {
+                if val.is_empty() {
+                    packages[pi].url_state = .Clear
+                    packages[pi].url = .None
+                } else {
+                    validate_url_span(data, ln.value)?
+                    packages[pi].url_state = .Set
+                    packages[pi].url = .Some(val)
+                }
+            } else if std.bytes.eq(bk, "install") {
+                if val.is_empty() {
+                    packages[pi].install_state = .Clear
+                    packages[pi].install = .None
+                } else {
+                    validate_relative_file_path_span(data, ln.value)?
+                    packages[pi].install_state = .Set
+                    packages[pi].install = .Some(val)
+                }
+            } else if std.bytes.eq(bk, "changelog") {
+                if val.is_empty() {
+                    packages[pi].changelog_state = .Clear
+                    packages[pi].changelog = .None
+                } else {
+                    validate_relative_file_path_span(data, ln.value)?
+                    packages[pi].changelog_state = .Set
+                    packages[pi].changelog = .Some(val)
+                }
+            } else if std.bytes.eq(bk, "arch") {
+                let a: Architecture = Architecture.parse(val)?
+                let list: Vec<Architecture> = if packages[pi].arch_override is .Some(existing) {
+                    existing.clone()
+                } else {
+                    []
+                }
+                list.push(move a)
+                packages[pi].arch_override = .Some(list)
+            } else if std.bytes.eq(bk, "groups") {
+                if val.is_empty() {
+                    packages[pi].groups_state = .Clear
+                    packages[pi].groups.clear()
+                } else {
+                    packages[pi].groups_state = .Set
+                    packages[pi].groups.push(move val)
+                }
+            } else if std.bytes.eq(bk, "license") {
+                if val.is_empty() {
+                    packages[pi].licenses_state = .Clear
+                    packages[pi].licenses.clear()
+                } else {
+                    packages[pi].licenses_state = .Set
+                    packages[pi].licenses.push(move val)
+                }
+            } else if std.bytes.eq(bk, "depends") {
+                if val.is_empty() {
+                    packages[pi].depends_state = .Clear
+                    packages[pi].depends.clear()
+                } else {
+                    packages[pi].depends_state = .Set
+                    packages[pi].depends.push(move RelationOrSoname.parse(val)?)
+                }
+            } else if std.bytes.eq(bk, "optdepends") {
+                if val.is_empty() {
+                    packages[pi].optdepends_state = .Clear
+                    packages[pi].optdepends.clear()
+                } else {
+                    packages[pi].optdepends_state = .Set
+                    packages[pi].optdepends.push(move OptionalDependency.parse(val)?)
+                }
+            } else if std.bytes.eq(bk, "provides") {
+                if val.is_empty() {
+                    packages[pi].provides_state = .Clear
+                    packages[pi].provides.clear()
+                } else {
+                    packages[pi].provides_state = .Set
+                    packages[pi].provides.push(move RelationOrSoname.parse(val)?)
+                }
+            } else if std.bytes.eq(bk, "conflicts") {
+                if val.is_empty() {
+                    packages[pi].conflicts_state = .Clear
+                    packages[pi].conflicts.clear()
+                } else {
+                    packages[pi].conflicts_state = .Set
+                    packages[pi].conflicts.push(move PackageRelation.parse(val)?)
+                }
+            } else if std.bytes.eq(bk, "replaces") {
+                if val.is_empty() {
+                    packages[pi].replaces_state = .Clear
+                    packages[pi].replaces.clear()
+                } else {
+                    packages[pi].replaces_state = .Set
+                    packages[pi].replaces.push(move PackageRelation.parse(val)?)
+                }
+            } else if std.bytes.eq(bk, "options") {
+                if val.is_empty() {
+                    packages[pi].options_state = .Clear
+                    packages[pi].options.clear()
+                } else {
+                    packages[pi].options_state = .Set
+                    packages[pi].options.push(move val)
+                }
+            } else if std.bytes.eq(bk, "backup") {
+                if val.is_empty() {
+                    packages[pi].backups_state = .Clear
+                    packages[pi].backups.clear()
+                } else {
+                    validate_relative_file_path_span(data, ln.value)?
+                    packages[pi].backups_state = .Set
+                    packages[pi].backups.push(move val)
+                }
+            } else {
+                fail .UnknownField { offset: ln.full_key.start }
+            }
+        } else {
+            // Inside the `pkgbase` section.
+            if ln.arch_suffix is .Some(aspan) {
+                let arch_s: str = span_to_str(data, aspan)?
+                push_arch_prop(mut base_arch_props, arch_s, bk, move val, ln.full_key.start, true)?
+            } else if std.bytes.eq(bk, "pkgdesc") {
+                base_pkgdesc = .Some(normalize_pkgdesc(ln.value.slice(data))?)
+            } else if std.bytes.eq(bk, "pkgver") {
+                if base_pkgver.is_some() { fail .DuplicateField { offset: ln.full_key.start } }
+                let _ = parse_version_view_span(data, ln.value)?
+                base_pkgver = .Some(val)
+            } else if std.bytes.eq(bk, "pkgrel") {
+                if base_pkgrel.is_some() { fail .DuplicateField { offset: ln.full_key.start } }
+                base_pkgrel = .Some(parse_pkgrel_view_span(data, ln.value)?)
+            } else if std.bytes.eq(bk, "epoch") {
+                if base_epoch.is_some() { fail .DuplicateField { offset: ln.full_key.start } }
+                base_epoch = .Some(parse_size_span(data, ln.value) catch {
+                    AlpmError.InvalidSize { offset } => fail .InvalidVersion { kind: .InvalidEpochChar, offset: offset },
+                    e => fail e,
+                })
+            } else if std.bytes.eq(bk, "url") {
+                validate_url_span(data, ln.value)?
+                base_url = .Some(val)
+            } else if std.bytes.eq(bk, "install") {
+                validate_relative_file_path_span(data, ln.value)?
+                base_install = .Some(val)
+            } else if std.bytes.eq(bk, "changelog") {
+                validate_relative_file_path_span(data, ln.value)?
+                base_changelog = .Some(val)
+            } else if std.bytes.eq(bk, "arch") {
+                base_arch.push(move Architecture.parse(val)?)
+            } else if std.bytes.eq(bk, "groups") {
+                base_groups.push(move val)
+            } else if std.bytes.eq(bk, "license") {
+                base_licenses.push(move val)
+            } else if std.bytes.eq(bk, "depends") {
+                base_depends.push(move RelationOrSoname.parse(val)?)
+            } else if std.bytes.eq(bk, "optdepends") {
+                base_optdepends.push(move OptionalDependency.parse(val)?)
+            } else if std.bytes.eq(bk, "makedepends") {
+                base_makedepends.push(move PackageRelation.parse(val)?)
+            } else if std.bytes.eq(bk, "checkdepends") {
+                base_checkdepends.push(move PackageRelation.parse(val)?)
+            } else if std.bytes.eq(bk, "provides") {
+                base_provides.push(move RelationOrSoname.parse(val)?)
+            } else if std.bytes.eq(bk, "conflicts") {
+                base_conflicts.push(move PackageRelation.parse(val)?)
+            } else if std.bytes.eq(bk, "replaces") {
+                base_replaces.push(move PackageRelation.parse(val)?)
+            } else if std.bytes.eq(bk, "noextract") {
+                base_noextract.push(move val)
+            } else if std.bytes.eq(bk, "options") {
+                base_options.push(move val)
+            } else if std.bytes.eq(bk, "backup") {
+                validate_relative_file_path_span(data, ln.value)?
+                base_backups.push(move val)
+            } else if std.bytes.eq(bk, "source") {
+                base_sources.push(move val)
+            } else if std.bytes.eq(bk, "validpgpkeys") {
+                base_pgp.push(move val)
+            } else if std.bytes.eq(bk, "sha256sums") {
+                base_sha256.push(move val)
+            } else if std.bytes.eq(bk, "sha512sums") {
+                base_sha512.push(move val)
+            } else if std.bytes.eq(bk, "b2sums") {
+                base_b2.push(move val)
+            } else if std.bytes.eq(bk, "md5sums") {
+                base_md5.push(move val)
+            } else if std.bytes.eq(bk, "sha1sums") {
+                base_sha1.push(move val)
+            } else if std.bytes.eq(bk, "cksums") {
+                base_ck.push(move val)
+            } else {
+                fail .UnknownField { offset: ln.full_key.start }
+            }
+        }
+    }
+
+    let .Some(bname) = base_name else { fail .Syntax { kind: .MissingPkgBase, offset: 0u64 } }
+    let .Some(bpv) = base_pkgver else { fail .MissingField { offset: 0u64 } }
+    let .Some(bpr) = base_pkgrel else { fail .MissingField { offset: 0u64 } }
+    if packages.is_empty() {
+        fail .Syntax { kind: .MissingPkgName, offset: 0u64 }
+    }
+
+    let ver: AlpmVersion = AlpmVersion {
+        epoch: base_epoch,
+        pkgver: bpv,
+        pkgrel_major: .Some(bpr.major),
+        pkgrel_minor: bpr.minor(),
+    }
+    let base: SrcInfoBase = SrcInfoBase {
+        name: bname,
+        pkgdesc: base_pkgdesc,
+        version: ver,
+        url: base_url,
+        install: base_install,
+        changelog: base_changelog,
+        arch: base_arch,
+        groups: base_groups,
+        licenses: base_licenses,
+        depends: base_depends,
+        optdepends: base_optdepends,
+        makedepends: base_makedepends,
+        checkdepends: base_checkdepends,
+        provides: base_provides,
+        conflicts: base_conflicts,
+        replaces: base_replaces,
+        noextract: base_noextract,
+        options: base_options,
+        backups: base_backups,
+        sources: base_sources,
+        validpgpkeys: base_pgp,
+        sha256sums: base_sha256,
+        sha512sums: base_sha512,
+        b2sums: base_b2,
+        md5sums: base_md5,
+        sha1sums: base_sha1,
+        cksums: base_ck,
+        arch_props: base_arch_props,
+    }
+    SrcInfo { base: base, packages: packages }
+}
+
+/// Parse an owned [[SrcInfo]] from a `str`.
+pub fn SrcInfo.parse_str(s: str) -> SrcInfo fails { AlpmError } {
+    SrcInfo.parse_bytes(s)?
+}
+
+/// Look up an [[ArchPropGroup]] by architecture name.
+priv fn find_arch_group(groups: Vec<ArchPropGroup>, arch_str: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < groups.len() {
+        if groups[i].arch == arch_str {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Resolve a split package `pkg_name` for target architecture `target_arch`,
+/// merging `pkgbase` defaults, `pkgname` overrides (including empty clears),
+/// and architecture-specific properties (`depends_<arch>`, `source_<arch>`, etc.).
+pub fn SrcInfo.resolve_package(
+    si: SrcInfo,
+    pkg_name: str,
+    target_arch: Architecture,
+) -> Option<MergedSrcPackage> {
+    let found: Option<u64> = .None
+    let pi: u64 = 0u64
+    while pi < si.packages.len() {
+        if si.packages[pi].name == pkg_name {
+            found = .Some(pi)
+            break
+        }
+        pi += 1u64
+    }
+    let .Some(idx) = found else { return .None }
+    let pkg: SrcInfoPackage = si.packages[idx].clone()
+    let arch_s: str = target_arch.to_str()
+
+    // Check architecture eligibility.
+    let allowed: Vec<Architecture> = if pkg.arch_override is .Some(ov) {
+        ov.clone()
+    } else {
+        si.base.arch.clone()
+    }
+    let arch_ok: bool = allowed.is_empty()
+    let ai: u64 = 0u64
+    while ai < allowed.len() {
+        if allowed[ai].is_any() || allowed[ai] == target_arch {
+            arch_ok = true
+            break
+        }
+        ai += 1u64
+    }
+    if !arch_ok {
+        return .None
+    }
+
+    let pkgdesc: Option<str> = match pkg.pkgdesc_state {
+        .Inherit => si.base.pkgdesc.clone(),
+        .Clear => .None,
+        .Set => pkg.pkgdesc.clone(),
+    }
+    let url: Option<str> = match pkg.url_state {
+        .Inherit => si.base.url.clone(),
+        .Clear => .None,
+        .Set => pkg.url.clone(),
+    }
+    let install: Option<str> = match pkg.install_state {
+        .Inherit => si.base.install.clone(),
+        .Clear => .None,
+        .Set => pkg.install.clone(),
+    }
+    let changelog: Option<str> = match pkg.changelog_state {
+        .Inherit => si.base.changelog.clone(),
+        .Clear => .None,
+        .Set => pkg.changelog.clone(),
+    }
+    let groups: Vec<str> = match pkg.groups_state {
+        .Inherit => si.base.groups.clone(),
+        .Clear => [],
+        .Set => pkg.groups.clone(),
+    }
+    let licenses: Vec<str> = match pkg.licenses_state {
+        .Inherit => si.base.licenses.clone(),
+        .Clear => [],
+        .Set => pkg.licenses.clone(),
+    }
+    let depends: Vec<RelationOrSoname> = match pkg.depends_state {
+        .Inherit => si.base.depends.clone(),
+        .Clear => [],
+        .Set => pkg.depends.clone(),
+    }
+    let optdepends: Vec<OptionalDependency> = match pkg.optdepends_state {
+        .Inherit => si.base.optdepends.clone(),
+        .Clear => [],
+        .Set => pkg.optdepends.clone(),
+    }
+    let provides: Vec<RelationOrSoname> = match pkg.provides_state {
+        .Inherit => si.base.provides.clone(),
+        .Clear => [],
+        .Set => pkg.provides.clone(),
+    }
+    let conflicts: Vec<PackageRelation> = match pkg.conflicts_state {
+        .Inherit => si.base.conflicts.clone(),
+        .Clear => [],
+        .Set => pkg.conflicts.clone(),
+    }
+    let replaces: Vec<PackageRelation> = match pkg.replaces_state {
+        .Inherit => si.base.replaces.clone(),
+        .Clear => [],
+        .Set => pkg.replaces.clone(),
+    }
+    let options: Vec<str> = match pkg.options_state {
+        .Inherit => si.base.options.clone(),
+        .Clear => [],
+        .Set => pkg.options.clone(),
+    }
+    let backups: Vec<str> = match pkg.backups_state {
+        .Inherit => si.base.backups.clone(),
+        .Clear => [],
+        .Set => pkg.backups.clone(),
+    }
+
+    let makedepends: Vec<PackageRelation> = si.base.makedepends.clone()
+    let checkdepends: Vec<PackageRelation> = si.base.checkdepends.clone()
+    let sources: Vec<str> = si.base.sources.clone()
+    let sha256sums: Vec<str> = si.base.sha256sums.clone()
+
+    // Merge architecture-specific properties from `pkgbase` (when not overridden) and `pkgname`.
+    if find_arch_group(si.base.arch_props, arch_s) is .Some(bi) {
+        let bg: ArchPropGroup = si.base.arch_props[bi].clone()
+        for i in 0..bg.makedepends.len() { makedepends.push(move bg.makedepends[i].clone()) }
+        for i in 0..bg.checkdepends.len() { checkdepends.push(move bg.checkdepends[i].clone()) }
+        for i in 0..bg.sources.len() { sources.push(move bg.sources[i].clone()) }
+        for i in 0..bg.sha256sums.len() { sha256sums.push(move bg.sha256sums[i].clone()) }
+        if find_arch_group(pkg.arch_props, arch_s).is_none() {
+            for i in 0..bg.depends.len() { depends.push(move bg.depends[i].clone()) }
+            for i in 0..bg.optdepends.len() { optdepends.push(move bg.optdepends[i].clone()) }
+            for i in 0..bg.provides.len() { provides.push(move bg.provides[i].clone()) }
+            for i in 0..bg.conflicts.len() { conflicts.push(move bg.conflicts[i].clone()) }
+            for i in 0..bg.replaces.len() { replaces.push(move bg.replaces[i].clone()) }
+        }
+    }
+    if find_arch_group(pkg.arch_props, arch_s) is .Some(pgi) {
+        let pg: ArchPropGroup = pkg.arch_props[pgi].clone()
+        for i in 0..pg.depends.len() { depends.push(move pg.depends[i].clone()) }
+        for i in 0..pg.optdepends.len() { optdepends.push(move pg.optdepends[i].clone()) }
+        for i in 0..pg.provides.len() { provides.push(move pg.provides[i].clone()) }
+        for i in 0..pg.conflicts.len() { conflicts.push(move pg.conflicts[i].clone()) }
+        for i in 0..pg.replaces.len() { replaces.push(move pg.replaces[i].clone()) }
+    }
+
+    .Some(MergedSrcPackage {
+        name: pkg.name,
+        pkgbase: si.base.name.clone(),
+        version: si.base.version.clone(),
+        arch: target_arch.clone(),
+        pkgdesc: pkgdesc,
+        url: url,
+        install: install,
+        changelog: changelog,
+        groups: groups,
+        licenses: licenses,
+        depends: depends,
+        optdepends: optdepends,
+        makedepends: makedepends,
+        checkdepends: checkdepends,
+        provides: provides,
+        conflicts: conflicts,
+        replaces: replaces,
+        options: options,
+        backups: backups,
+        sources: sources,
+        sha256sums: sha256sums,
+    })
+}
+
+/// Canonical `.SRCINFO` writer matching `makepkg --printsrcinfo` / `alpm-srcinfo`.
+@derive(Copy, Eq, Show)
+pub struct SrcInfoWriter {
+    pub indent_tab: bool
+}
+
+/// Construct a default [[SrcInfoWriter]] using tab indentation (`\tkey = value`).
+@inline(always)
+pub fn SrcInfoWriter.default() -> SrcInfoWriter {
+    SrcInfoWriter { indent_tab: true }
+}
+
+priv fn push_src_prop(w: SrcInfoWriter, mut buf: std.bytes.Bytes, key: str, val: str) {
+    if w.indent_tab {
+        buf.push_byte(0x09u8)
+    } else {
+        buf.push_str("  ")
+    }
+    buf.push_str(key)
+    buf.push_str(" = ")
+    buf.push_str(val)
+    buf.push_byte(0x0Au8)
+}
+
+priv fn push_src_arch_prop(w: SrcInfoWriter, mut buf: std.bytes.Bytes, key: str, arch: str, val: str) {
+    if w.indent_tab {
+        buf.push_byte(0x09u8)
+    } else {
+        buf.push_str("  ")
+    }
+    buf.push_str(key)
+    buf.push_byte(0x5Fu8)
+    buf.push_str(arch)
+    buf.push_str(" = ")
+    buf.push_str(val)
+    buf.push_byte(0x0Au8)
+}
+
+/// Append canonical `.SRCINFO` representation of `si` into `buf`.
+pub fn SrcInfoWriter.push_into(w: SrcInfoWriter, si: SrcInfo, mut buf: std.bytes.Bytes) {
+    push_kv_line(mut buf, "pkgbase", si.base.name)
+    if si.base.pkgdesc is .Some(d) { push_src_prop(w, mut buf, "pkgdesc", d) }
+    push_src_prop(w, mut buf, "pkgver", si.base.version.pkgver)
+    let rel_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    rel_buf.push_u64(si.base.version.pkgrel_major ?? 1u64)
+    if si.base.version.pkgrel_minor is .Some(m) {
+        rel_buf.push_byte(0x2Eu8)
+        rel_buf.push_u64(m)
+    }
+    let rel_s: str = rel_buf.into_str_lossy()
+    push_src_prop(w, mut buf, "pkgrel", rel_s)
+    if si.base.version.epoch is .Some(e) {
+        let eb: std.bytes.Bytes = std.bytes.Bytes.new()
+        eb.push_u64(e)
+        push_src_prop(w, mut buf, "epoch", eb.into_str_lossy())
+    }
+    if si.base.url is .Some(u) { push_src_prop(w, mut buf, "url", u) }
+    if si.base.install is .Some(ins) { push_src_prop(w, mut buf, "install", ins) }
+    if si.base.changelog is .Some(chg) { push_src_prop(w, mut buf, "changelog", chg) }
+
+    for i in 0..si.base.arch.len() { push_src_prop(w, mut buf, "arch", si.base.arch[i].to_str()) }
+    for i in 0..si.base.groups.len() { push_src_prop(w, mut buf, "groups", si.base.groups[i]) }
+    for i in 0..si.base.licenses.len() { push_src_prop(w, mut buf, "license", si.base.licenses[i]) }
+    for i in 0..si.base.checkdepends.len() { push_src_prop(w, mut buf, "checkdepends", si.base.checkdepends[i].to_str()) }
+    for i in 0..si.base.makedepends.len() { push_src_prop(w, mut buf, "makedepends", si.base.makedepends[i].to_str()) }
+    for i in 0..si.base.depends.len() { push_src_prop(w, mut buf, "depends", si.base.depends[i].to_str()) }
+    for i in 0..si.base.optdepends.len() { push_src_prop(w, mut buf, "optdepends", si.base.optdepends[i].to_str()) }
+    for i in 0..si.base.provides.len() { push_src_prop(w, mut buf, "provides", si.base.provides[i].to_str()) }
+    for i in 0..si.base.conflicts.len() { push_src_prop(w, mut buf, "conflicts", si.base.conflicts[i].to_str()) }
+    for i in 0..si.base.replaces.len() { push_src_prop(w, mut buf, "replaces", si.base.replaces[i].to_str()) }
+    for i in 0..si.base.noextract.len() { push_src_prop(w, mut buf, "noextract", si.base.noextract[i]) }
+    for i in 0..si.base.options.len() { push_src_prop(w, mut buf, "options", si.base.options[i]) }
+    for i in 0..si.base.backups.len() { push_src_prop(w, mut buf, "backup", si.base.backups[i]) }
+    for i in 0..si.base.sources.len() { push_src_prop(w, mut buf, "source", si.base.sources[i]) }
+    for i in 0..si.base.validpgpkeys.len() { push_src_prop(w, mut buf, "validpgpkeys", si.base.validpgpkeys[i]) }
+    for i in 0..si.base.md5sums.len() { push_src_prop(w, mut buf, "md5sums", si.base.md5sums[i]) }
+    for i in 0..si.base.sha1sums.len() { push_src_prop(w, mut buf, "sha1sums", si.base.sha1sums[i]) }
+    for i in 0..si.base.sha256sums.len() { push_src_prop(w, mut buf, "sha256sums", si.base.sha256sums[i]) }
+    for i in 0..si.base.sha512sums.len() { push_src_prop(w, mut buf, "sha512sums", si.base.sha512sums[i]) }
+    for i in 0..si.base.b2sums.len() { push_src_prop(w, mut buf, "b2sums", si.base.b2sums[i]) }
+    for i in 0..si.base.cksums.len() { push_src_prop(w, mut buf, "cksums", si.base.cksums[i]) }
+
+    for gi in 0..si.base.arch_props.len() {
+        let g: view ArchPropGroup = si.base.arch_props[gi]
+        for i in 0..g.sources.len() { push_src_arch_prop(w, mut buf, "source", g.arch, g.sources[i]) }
+        for i in 0..g.provides.len() { push_src_arch_prop(w, mut buf, "provides", g.arch, g.provides[i].to_str()) }
+        for i in 0..g.conflicts.len() { push_src_arch_prop(w, mut buf, "conflicts", g.arch, g.conflicts[i].to_str()) }
+        for i in 0..g.depends.len() { push_src_arch_prop(w, mut buf, "depends", g.arch, g.depends[i].to_str()) }
+        for i in 0..g.replaces.len() { push_src_arch_prop(w, mut buf, "replaces", g.arch, g.replaces[i].to_str()) }
+        for i in 0..g.optdepends.len() { push_src_arch_prop(w, mut buf, "optdepends", g.arch, g.optdepends[i].to_str()) }
+        for i in 0..g.makedepends.len() { push_src_arch_prop(w, mut buf, "makedepends", g.arch, g.makedepends[i].to_str()) }
+        for i in 0..g.checkdepends.len() { push_src_arch_prop(w, mut buf, "checkdepends", g.arch, g.checkdepends[i].to_str()) }
+        for i in 0..g.md5sums.len() { push_src_arch_prop(w, mut buf, "md5sums", g.arch, g.md5sums[i]) }
+        for i in 0..g.sha1sums.len() { push_src_arch_prop(w, mut buf, "sha1sums", g.arch, g.sha1sums[i]) }
+        for i in 0..g.sha256sums.len() { push_src_arch_prop(w, mut buf, "sha256sums", g.arch, g.sha256sums[i]) }
+        for i in 0..g.sha512sums.len() { push_src_arch_prop(w, mut buf, "sha512sums", g.arch, g.sha512sums[i]) }
+        for i in 0..g.b2sums.len() { push_src_arch_prop(w, mut buf, "b2sums", g.arch, g.b2sums[i]) }
+        for i in 0..g.cksums.len() { push_src_arch_prop(w, mut buf, "cksums", g.arch, g.cksums[i]) }
+    }
+
+    for pi in 0..si.packages.len() {
+        buf.push_byte(0x0Au8)
+        let pkg: view SrcInfoPackage = si.packages[pi]
+        push_kv_line(mut buf, "pkgname", pkg.name)
+        match pkg.pkgdesc_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "pkgdesc", ""),
+            .Set => if pkg.pkgdesc is .Some(d) { push_src_prop(w, mut buf, "pkgdesc", d) },
+        }
+        match pkg.url_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "url", ""),
+            .Set => if pkg.url is .Some(u) { push_src_prop(w, mut buf, "url", u) },
+        }
+        match pkg.install_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "install", ""),
+            .Set => if pkg.install is .Some(ins) { push_src_prop(w, mut buf, "install", ins) },
+        }
+        match pkg.changelog_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "changelog", ""),
+            .Set => if pkg.changelog is .Some(chg) { push_src_prop(w, mut buf, "changelog", chg) },
+        }
+        if pkg.arch_override is .Some(ov) {
+            for i in 0..ov.len() { push_src_prop(w, mut buf, "arch", ov[i].to_str()) }
+        }
+        match pkg.groups_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "groups", ""),
+            .Set => for i in 0..pkg.groups.len() { push_src_prop(w, mut buf, "groups", pkg.groups[i]) },
+        }
+        match pkg.licenses_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "license", ""),
+            .Set => for i in 0..pkg.licenses.len() { push_src_prop(w, mut buf, "license", pkg.licenses[i]) },
+        }
+        match pkg.depends_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "depends", ""),
+            .Set => for i in 0..pkg.depends.len() { push_src_prop(w, mut buf, "depends", pkg.depends[i].to_str()) },
+        }
+        match pkg.optdepends_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "optdepends", ""),
+            .Set => for i in 0..pkg.optdepends.len() { push_src_prop(w, mut buf, "optdepends", pkg.optdepends[i].to_str()) },
+        }
+        match pkg.provides_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "provides", ""),
+            .Set => for i in 0..pkg.provides.len() { push_src_prop(w, mut buf, "provides", pkg.provides[i].to_str()) },
+        }
+        match pkg.conflicts_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "conflicts", ""),
+            .Set => for i in 0..pkg.conflicts.len() { push_src_prop(w, mut buf, "conflicts", pkg.conflicts[i].to_str()) },
+        }
+        match pkg.replaces_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "replaces", ""),
+            .Set => for i in 0..pkg.replaces.len() { push_src_prop(w, mut buf, "replaces", pkg.replaces[i].to_str()) },
+        }
+        match pkg.options_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "options", ""),
+            .Set => for i in 0..pkg.options.len() { push_src_prop(w, mut buf, "options", pkg.options[i]) },
+        }
+        match pkg.backups_state {
+            .Inherit => (),
+            .Clear => push_src_prop(w, mut buf, "backup", ""),
+            .Set => for i in 0..pkg.backups.len() { push_src_prop(w, mut buf, "backup", pkg.backups[i]) },
+        }
+        for gi in 0..pkg.arch_props.len() {
+            let g: view ArchPropGroup = pkg.arch_props[gi]
+            for i in 0..g.depends.len() { push_src_arch_prop(w, mut buf, "depends", g.arch, g.depends[i].to_str()) }
+            for i in 0..g.optdepends.len() { push_src_arch_prop(w, mut buf, "optdepends", g.arch, g.optdepends[i].to_str()) }
+            for i in 0..g.provides.len() { push_src_arch_prop(w, mut buf, "provides", g.arch, g.provides[i].to_str()) }
+            for i in 0..g.conflicts.len() { push_src_arch_prop(w, mut buf, "conflicts", g.arch, g.conflicts[i].to_str()) }
+            for i in 0..g.replaces.len() { push_src_arch_prop(w, mut buf, "replaces", g.arch, g.replaces[i].to_str()) }
+        }
+    }
+}
+
+/// Serialize `si` into a canonical `.SRCINFO` string.
+pub fn SrcInfoWriter.to_srcinfo(w: SrcInfoWriter, si: SrcInfo) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    w.push_into(si, mut buf)
+    buf.into_str_lossy()
+}

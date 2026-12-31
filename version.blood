@@ -1,0 +1,799 @@
+/// Zero-allocation Arch Linux ALPM version parser, validator, official
+/// `alpm_pkg_vercmp` (`vercmp`) comparator, and formatter per
+/// `alpm-package-version(7)`, `alpm-pkgver(7)`, `alpm-epoch(7)`, and
+/// `alpm-pkgrel(7)` (100% parity with `libalpm`/`pacman` and `alpm-types`).
+///
+/// Every view-based API (`parse_version_view`, `parse_full_version_view`,
+/// `vercmp_pkgver_bytes`, `vercmp_views`, `vercmp_str`, `cmp_version_views_strict`,
+/// and `format_version_into`) executes with **0 heap allocations** (proven under
+/// `@budget(max_heap_allocs: 0)` in the Blood BIR VM), including arbitrary-length
+/// numeric segments without BigInt heap allocation or integer overflow.
+namespace alpm_pkg
+
+/// Return `true` when `b` is an ASCII decimal digit `'0'..='9'`.
+@inline(always)
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+/// Return `true` when `b` is an ASCII letter `'A'..='Z'` or `'a'..='z'`.
+@inline(always)
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+/// Return `true` when `b` is ASCII alphanumeric (`0-9`, `A-Z`, `a-z`).
+@inline(always)
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || is_ascii_alpha(b)
+}
+
+/// Return `true` when `b` is ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`, `'\x0b'`, `'\x0c'`).
+@inline(always)
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+/// Return `true` when `b` is allowed in an `alpm-pkgver` per `alpm-types`:
+/// ASCII (`<= 0x7F`), excluding `:`, `/`, `-`, `<`, `>`, `=`, and whitespace.
+@inline(always)
+pub fn is_valid_pkgver_byte(b: u8) -> bool {
+    if b > 0x7Fu8 || is_ascii_ws(b) {
+        return false
+    }
+    b != 0x3Au8 // ':'
+        && b != 0x2Fu8 // '/'
+        && b != 0x2Du8 // '-'
+        && b != 0x3Cu8 // '<'
+        && b != 0x3Eu8 // '>'
+        && b != 0x3Du8 // '='
+}
+
+/// Segment kind emitted by the zero-alloc `alpm-pkgver` segmenter.
+@derive(Copy, Eq, Show)
+priv enum SegKind {
+    End
+    Segment
+    SubSegment
+    TrailingDelim
+}
+
+/// One scanned token of an `alpm-pkgver` string.
+@derive(Copy, Eq, Show)
+priv struct SegToken {
+    priv kind: SegKind
+    priv start: u64
+    priv end: u64
+    priv delims: u64
+    priv is_num: bool
+}
+
+/// Zero-allocation cursor scanning `VersionSegment` tokens from `[u8]`.
+@derive(Copy, Eq, Show)
+priv struct VerCursor {
+    priv pos: u64
+    priv in_segment: bool
+}
+
+@inline(always)
+priv fn VerCursor.new() -> VerCursor {
+    VerCursor { pos: 0u64, in_segment: false }
+}
+
+/// Advance cursor to the next segment/sub-segment/trailing-delimiter token.
+@inline
+priv fn VerCursor.next(mut c: VerCursor, buf: [u8]) -> SegToken {
+    let n: u64 = buf.len()
+    let delims: u64 = 0u64
+    while c.pos < n && !is_ascii_alnum(buf[c.pos]) {
+        c.pos += 1u64
+        delims += 1u64
+        c.in_segment = false
+    }
+    if c.pos >= n {
+        if delims == 0u64 {
+            return SegToken { kind: .End, start: c.pos, end: c.pos, delims: 0u64, is_num: false }
+        }
+        return SegToken { kind: .TrailingDelim, start: c.pos, end: c.pos, delims: delims, is_num: false }
+    }
+    let start: u64 = c.pos
+    let is_num: bool = is_ascii_digit(buf[start])
+    c.pos += 1u64
+    if is_num {
+        while c.pos < n && is_ascii_digit(buf[c.pos]) {
+            c.pos += 1u64
+        }
+    } else {
+        while c.pos < n && is_ascii_alpha(buf[c.pos]) {
+            c.pos += 1u64
+        }
+    }
+    let end: u64 = c.pos
+    if !c.in_segment {
+        c.in_segment = true
+        SegToken { kind: .Segment, start: start, end: end, delims: delims, is_num: is_num }
+    } else {
+        SegToken { kind: .SubSegment, start: start, end: end, delims: 0u64, is_num: is_num }
+    }
+}
+
+/// Compare two ASCII decimal digit slices numerically ignoring leading zeros
+/// without overflow or heap allocation (handles arbitrary length).
+@inline
+priv fn cmp_numeric_segments(a: [u8], a_start: u64, a_end: u64, b: [u8], b_start: u64, b_end: u64) -> Ordering {
+    let ia: u64 = a_start
+    let ib: u64 = b_start
+    while ia < a_end && a[ia] == 0x30u8 {
+        ia += 1u64
+    }
+    while ib < b_end && b[ib] == 0x30u8 {
+        ib += 1u64
+    }
+    let la: u64 = a_end - ia
+    let lb: u64 = b_end - ib
+    if la != lb {
+        return if la < lb { .Less } else { .Greater }
+    }
+    while ia < a_end {
+        let ca: u8 = a[ia]
+        let cb: u8 = b[ib]
+        if ca != cb {
+            return if ca < cb { .Less } else { .Greater }
+        }
+        ia += 1u64
+        ib += 1u64
+    }
+    .Equal
+}
+
+/// Compare two ASCII alphabetic slices lexicographically.
+@inline
+priv fn cmp_alpha_segments(a: [u8], a_start: u64, a_end: u64, b: [u8], b_start: u64, b_end: u64) -> Ordering {
+    let ia: u64 = a_start
+    let ib: u64 = b_start
+    while ia < a_end && ib < b_end {
+        let ca: u8 = a[ia]
+        let cb: u8 = b[ib]
+        if ca != cb {
+            return if ca < cb { .Less } else { .Greater }
+        }
+        ia += 1u64
+        ib += 1u64
+    }
+    let la: u64 = a_end - a_start
+    let lb: u64 = b_end - b_start
+    if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+}
+
+/// Official `libalpm` / `alpm-types` `rpmvercmp` comparator for `pkgver` slices.
+///
+/// Handles:
+/// - Delimiter counting (`1..0 > 1.2`, `1+0 == 1.0`)
+/// - Trailing delimiters (`1.0. > 1.0`, `1.0.. == 1.0.`, `1.0. > 1.0.alpha`, `1.0. < 1.0.0`)
+/// - Pre-release alphabetic sub-segments (`1.0a < 1.0b < 1.0beta < 1.0p < 1.0pre < 1.0rc < 1.0 < 1.0.a < 1.0.1`)
+/// - Numeric sub-segments (`1.alpha0 > 1.alpha`, `1.alpha.0 > 1.alpha0.0`)
+/// - Arbitrary-length numeric comparison ignoring leading zeros with **0 heap allocs**.
+@inline
+pub fn vercmp_pkgver_bytes(a: [u8], b: [u8]) -> Ordering {
+    if std.bytes.eq(a, b) {
+        return .Equal
+    }
+    let ca: VerCursor = VerCursor.new()
+    let cb: VerCursor = VerCursor.new()
+
+    while true {
+        let sa: SegToken = ca.next(a)
+        let sb: SegToken = cb.next(b)
+
+        // End-of-string checks.
+        if sa.kind == .End && sb.kind == .End {
+            return .Equal
+        }
+        if sb.kind == .End {
+            // `a` is longer than `b`.
+            if sa.kind == .SubSegment && !sa.is_num {
+                return .Less
+            }
+            return .Greater
+        }
+        if sa.kind == .End {
+            // `b` is longer than `a`.
+            if sb.kind == .SubSegment && !sb.is_num {
+                return .Greater
+            }
+            return .Less
+        }
+
+        // Trailing-delimiter checks.
+        if sa.kind == .TrailingDelim && sb.kind == .TrailingDelim {
+            return .Equal
+        }
+        if sa.kind == .TrailingDelim {
+            if !sb.is_num {
+                return .Greater
+            }
+            return .Less
+        }
+        if sb.kind == .TrailingDelim {
+            if !sa.is_num {
+                return .Less
+            }
+            return .Greater
+        }
+
+        // Segment vs SubSegment / delimiter count checks.
+        if sa.kind == .Segment && sb.kind == .Segment {
+            if sa.delims != sb.delims {
+                return if sa.delims < sb.delims { .Less } else { .Greater }
+            }
+        } else if sa.kind == .Segment && sb.kind == .SubSegment {
+            return .Greater
+        } else if sa.kind == .SubSegment && sb.kind == .Segment {
+            return .Less
+        }
+
+        // Numeric beats alphabetic.
+        if sa.is_num && !sb.is_num {
+            return .Greater
+        }
+        if !sa.is_num && sb.is_num {
+            return .Less
+        }
+
+        let ord: Ordering = if sa.is_num {
+            cmp_numeric_segments(a, sa.start, sa.end, b, sb.start, sb.end)
+        } else {
+            cmp_alpha_segments(a, sa.start, sa.end, b, sb.start, sb.end)
+        }
+        if ord != .Equal {
+            return ord
+        }
+    }
+    .Equal
+}
+
+/// Zero-allocation parsed view of an `alpm-pkgrel` (`major[.minor]`). Compact 24-byte layout.
+@derive(Copy, Eq, Show)
+pub struct PkgRelView {
+    pub major: u64
+    pub minor_val: u64
+    pub has_minor: bool
+}
+
+/// Return `minor` as an `Option<u64>`.
+@inline(always)
+pub fn PkgRelView.minor(r: PkgRelView) -> Option<u64> {
+    if r.has_minor { .Some(r.minor_val) } else { .None }
+}
+
+/// Compare two [[PkgRelView]] values per `alpm-pkgrel(7)` (`1 < 1.0 < 1.1 < 1.2 < 1.10 < 2`).
+@inline
+pub fn cmp_pkgrel(a: PkgRelView, b: PkgRelView) -> Ordering {
+    if a.major != b.major {
+        return if a.major < b.major { .Less } else { .Greater }
+    }
+    if !a.has_minor && !b.has_minor {
+        return .Equal
+    }
+    if !a.has_minor {
+        return .Less
+    }
+    if !b.has_minor {
+        return .Greater
+    }
+    if a.minor_val < b.minor_val { .Less } else if a.minor_val > b.minor_val { .Greater } else { .Equal }
+}
+
+/// Zero-allocation parsed view of an ALPM version `[epoch:]pkgver[-pkgrel]`.
+///
+/// Compact 48-byte `@derive(Copy)` layout (`flags` bits: 1 = has_epoch,
+/// 2 = has_pkgrel, 4 = has_pkgrel_minor).
+@derive(Copy, Eq, Show)
+pub struct AlpmVersionView {
+    /// Numeric epoch value (`0` when `has_epoch()` is `false`).
+    pub epoch_val: u64
+    /// Byte span of the upstream `pkgver` inside the caller's source buffer.
+    pub pkgver: Span
+    /// Major `pkgrel` integer (`0` when `has_pkgrel()` is `false`).
+    pub pkgrel_major_val: u64
+    /// Minor `pkgrel` integer (`0` when `has_pkgrel_minor()` is `false`).
+    pub pkgrel_minor_val: u64
+    /// Bitflags: bit 0 = `has_epoch`, bit 1 = `has_pkgrel`, bit 2 = `has_pkgrel_minor`.
+    pub flags: u8
+}
+
+/// Return `true` when `v` had an explicit `epoch:` prefix.
+@inline(always)
+pub fn AlpmVersionView.has_epoch(v: AlpmVersionView) -> bool {
+    (v.flags & 1u8) != 0u8
+}
+
+/// Return explicit `epoch` as `Option<u64>`.
+@inline(always)
+pub fn AlpmVersionView.epoch(v: AlpmVersionView) -> Option<u64> {
+    if v.has_epoch() { .Some(v.epoch_val) } else { .None }
+}
+
+/// Return explicit epoch or `0` when omitted.
+@inline(always)
+pub fn AlpmVersionView.epoch_or_zero(v: AlpmVersionView) -> u64 {
+    if v.has_epoch() { v.epoch_val } else { 0u64 }
+}
+
+/// Return `true` when `v` includes a `pkgrel` component (FullVersion).
+@inline(always)
+pub fn AlpmVersionView.is_full(v: AlpmVersionView) -> bool {
+    (v.flags & 2u8) != 0u8
+}
+
+/// Return `true` when `v` has a `pkgrel.minor` sub-release component.
+@inline(always)
+pub fn AlpmVersionView.has_pkgrel_minor(v: AlpmVersionView) -> bool {
+    (v.flags & 4u8) != 0u8
+}
+
+/// Return `pkgrel` as an `Option<PkgRelView>`.
+@inline(always)
+pub fn AlpmVersionView.pkgrel(v: AlpmVersionView) -> Option<PkgRelView> {
+    if v.is_full() {
+        .Some(PkgRelView {
+            major: v.pkgrel_major_val,
+            minor_val: v.pkgrel_minor_val,
+            has_minor: v.has_pkgrel_minor(),
+        })
+    } else {
+        .None
+    }
+}
+
+/// Construct an empty placeholder [[AlpmVersionView]] at `offset`.
+@inline(always)
+pub fn AlpmVersionView.empty(offset: u64) -> AlpmVersionView {
+    AlpmVersionView {
+        epoch_val: 0u64,
+        pkgver: Span.empty(offset),
+        pkgrel_major_val: 0u64,
+        pkgrel_minor_val: 0u64,
+        flags: 0u8,
+    }
+}
+
+/// Parse an unsigned decimal integer `u64` from `data[start..end)` with overflow check.
+@inline
+priv fn parse_u64_span(data: [u8], start: u64, end: u64, is_epoch: bool) -> u64 fails { AlpmError } {
+    if start >= end {
+        if is_epoch {
+            fail .InvalidVersion { kind: .EmptyEpoch, offset: start }
+        }
+        fail .InvalidVersion { kind: .EmptyPkgrel, offset: start }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b: u8 = data[i]
+        if !is_ascii_digit(b) {
+            if is_epoch {
+                fail .InvalidVersion { kind: .InvalidEpochChar, offset: i }
+            }
+            fail .InvalidVersion { kind: .InvalidPkgrelChar, offset: i }
+        }
+        let d: u64 = (b - 0x30u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            if is_epoch {
+                fail .EpochOverflow { offset: i }
+            }
+            fail .PkgrelOverflow { offset: i }
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    acc
+}
+
+/// Parse an `alpm-pkgrel` (`major` or `major.minor`) inside `data[span.start..span.end)`.
+@inline
+pub fn parse_pkgrel_view_span(data: [u8], span: Span) -> PkgRelView fails { AlpmError } {
+    let start: u64 = span.start
+    let end: u64 = span.end
+    if start >= end {
+        fail .InvalidVersion { kind: .EmptyPkgrel, offset: start }
+    }
+    let dot: u64 = std.bytes.find_byte(data, start, end, 0x2Eu8)
+    if dot == end {
+        let maj: u64 = parse_u64_span(data, start, end, false)?
+        return PkgRelView { major: maj, minor_val: 0u64, has_minor: false }
+    }
+    if dot == start {
+        fail .InvalidVersion { kind: .InvalidPkgrelChar, offset: dot }
+    }
+    let maj: u64 = parse_u64_span(data, start, dot, false)?
+    let minor_start: u64 = dot + 1u64
+    if minor_start >= end {
+        fail .InvalidVersion { kind: .InvalidPkgrelMinor, offset: dot }
+    }
+    // Reject extra dots like `1.0.0`.
+    let dot2: u64 = std.bytes.find_byte(data, minor_start, end, 0x2Eu8)
+    if dot2 < end {
+        fail .InvalidVersion { kind: .InvalidPkgrelMinor, offset: dot2 }
+    }
+    let min_v: u64 = parse_u64_span(data, minor_start, end, false)?
+    PkgRelView { major: maj, minor_val: min_v, has_minor: true }
+}
+
+/// Internal zero-allocation ALPM version parser over `data[span.start..span.end)`.
+@inline
+priv fn parse_version_view_impl(data: [u8], span: Span, require_pkgrel: bool) -> AlpmVersionView fails { AlpmError } {
+    let start: u64 = span.start
+    let end: u64 = span.end
+    if start >= end {
+        fail .InvalidVersion { kind: .Empty, offset: start }
+    }
+
+    let pos: u64 = start
+    let epoch_val: u64 = 0u64
+    let flags: u8 = 0u8
+
+    // Optional `[epoch:]`.
+    let colon: u64 = std.bytes.find_byte(data, pos, end, 0x3Au8)
+    if colon < end {
+        epoch_val = parse_u64_span(data, pos, colon, true)?
+        flags = flags | 1u8
+        pos = colon + 1u64
+        if pos >= end {
+            fail .InvalidVersion { kind: .EmptyPkgver, offset: pos }
+        }
+        // Reject a second colon.
+        let colon2: u64 = std.bytes.find_byte(data, pos, end, 0x3Au8)
+        if colon2 < end {
+            fail .InvalidVersion { kind: .ExtraComponent, offset: colon2 }
+        }
+    }
+
+    // Optional `[-pkgrel]`.
+    let dash: u64 = std.bytes.find_byte(data, pos, end, 0x2Du8)
+    let pkgver_end: u64 = dash
+    if pkgver_end <= pos {
+        fail .InvalidVersion { kind: .EmptyPkgver, offset: pos }
+    }
+
+    // Validate every byte of `pkgver`.
+    let i: u64 = pos
+    while i < pkgver_end {
+        if !is_valid_pkgver_byte(data[i]) {
+            fail .InvalidVersion { kind: .InvalidPkgverChar, offset: i }
+        }
+        i += 1u64
+    }
+
+    let rel_maj: u64 = 0u64
+    let rel_min: u64 = 0u64
+    if dash < end {
+        let rel_start: u64 = dash + 1u64
+        if rel_start >= end {
+            fail .InvalidVersion { kind: .EmptyPkgrel, offset: dash }
+        }
+        // Reject a second dash.
+        let dash2: u64 = std.bytes.find_byte(data, rel_start, end, 0x2Du8)
+        if dash2 < end {
+            fail .InvalidVersion { kind: .ExtraComponent, offset: dash2 }
+        }
+        let rv: PkgRelView = parse_pkgrel_view_span(data, Span.new(rel_start, end))?
+        rel_maj = rv.major
+        rel_min = rv.minor_val
+        flags = flags | 2u8
+        if rv.has_minor {
+            flags = flags | 4u8
+        }
+    } else if require_pkgrel {
+        fail .InvalidVersion { kind: .MissingPkgrel, offset: end }
+    }
+
+    AlpmVersionView {
+        epoch_val: epoch_val,
+        pkgver: Span.new(pos, pkgver_end),
+        pkgrel_major_val: rel_maj,
+        pkgrel_minor_val: rel_min,
+        flags: flags,
+    }
+}
+
+/// Parse an ALPM version `[epoch:]pkgver[-pkgrel]` inside `data[span.start..span.end)`
+/// with **0 heap allocations**.
+@inline
+pub fn parse_version_view_span(data: [u8], span: Span) -> AlpmVersionView fails { AlpmError } {
+    parse_version_view_impl(data, span, false)?
+}
+
+/// Parse an ALPM version `[epoch:]pkgver[-pkgrel]` from `s` with **0 heap allocations**.
+@inline
+pub fn parse_version_view(s: [u8]) -> AlpmVersionView fails { AlpmError } {
+    parse_version_view_impl(s, Span.new(0u64, s.len()), false)?
+}
+
+/// Parse a full ALPM version `[epoch:]pkgver-pkgrel` (mandatory `-pkgrel`,
+/// as required in `.PKGINFO` and `.BUILDINFO`) inside `data[span.start..span.end)`
+/// with **0 heap allocations**.
+@inline
+pub fn parse_full_version_view_span(data: [u8], span: Span) -> AlpmVersionView fails { AlpmError } {
+    parse_version_view_impl(data, span, true)?
+}
+
+/// Parse a full ALPM version `[epoch:]pkgver-pkgrel` from `s` with **0 heap allocations**.
+@inline
+pub fn parse_full_version_view(s: [u8]) -> AlpmVersionView fails { AlpmError } {
+    parse_version_view_impl(s, Span.new(0u64, s.len()), true)?
+}
+
+/// Official `libalpm` `alpm_pkg_vercmp` comparison on two [[AlpmVersionView]]s
+/// with **0 heap allocations**.
+///
+/// - `epoch` defaults to `0` when omitted (`0:1.0 == 1.0`).
+/// - `pkgver` uses [[vercmp_pkgver_bytes]].
+/// - `pkgrel` is compared when both sides specify it; if only one side omits
+///   `pkgrel`, `pkgrel` is ignored (exact `libalpm` / `vercmp(8)` semantics).
+@inline
+pub fn vercmp_views(a: AlpmVersionView, a_buf: [u8], b: AlpmVersionView, b_buf: [u8]) -> Ordering {
+    let ea: u64 = a.epoch_or_zero()
+    let eb: u64 = b.epoch_or_zero()
+    if ea != eb {
+        return if ea < eb { .Less } else { .Greater }
+    }
+    let po: Ordering = vercmp_pkgver_bytes(a.pkgver.slice(a_buf), b.pkgver.slice(b_buf))
+    if po != .Equal {
+        return po
+    }
+    match (a.pkgrel(), b.pkgrel()) {
+        (.Some(ra), .Some(rb)) => cmp_pkgrel(ra, rb),
+        _ => .Equal,
+    }
+}
+
+/// Strict total-order comparison matching `alpm-types`'s `Ord` on `Version` /
+/// `FullVersion` (`None < Some(_)` for `pkgrel`; `epoch` defaults to `0`).
+///
+/// When both versions have `pkgrel` (all `FullVersion`s), `vercmp_views` and
+/// `cmp_version_views_strict` return identical results.
+@inline
+pub fn cmp_version_views_strict(a: AlpmVersionView, a_buf: [u8], b: AlpmVersionView, b_buf: [u8]) -> Ordering {
+    let ea: u64 = a.epoch_or_zero()
+    let eb: u64 = b.epoch_or_zero()
+    if ea != eb {
+        return if ea < eb { .Less } else { .Greater }
+    }
+    let po: Ordering = vercmp_pkgver_bytes(a.pkgver.slice(a_buf), b.pkgver.slice(b_buf))
+    if po != .Equal {
+        return po
+    }
+    match (a.pkgrel(), b.pkgrel()) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Less,
+        (.Some(_), .None) => .Greater,
+        (.Some(ra), .Some(rb)) => cmp_pkgrel(ra, rb),
+    }
+}
+
+/// Parse and compare two ALPM version strings using official `vercmp` semantics
+/// with **0 heap allocations**.
+@inline
+pub fn vercmp_str(a: [u8], b: [u8]) -> Ordering fails { AlpmError } {
+    let va: AlpmVersionView = parse_version_view(a)?
+    let vb: AlpmVersionView = parse_version_view(b)?
+    vercmp_views(va, a, vb, b)
+}
+
+/// Return `-1`, `0`, or `1` like `vercmp(8)` and `alpm_pkg_vercmp`.
+@inline
+pub fn vercmp_i8(a: [u8], b: [u8]) -> i8 fails { AlpmError } {
+    match vercmp_str(a, b)? {
+        .Less => -1i8,
+        .Equal => 0i8,
+        .Greater => 1i8,
+    }
+}
+
+/// Write decimal representation of `v` into `out[pos..]`, returning new cursor.
+@inline
+priv fn write_u64_into(v: u64, mut out: [u8], pos: u64) -> u64 fails { AlpmError } {
+    let tmp: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let cur: u64 = v
+    if cur == 0u64 {
+        tmp[0u64] = 0x30u8
+        n = 1u64
+    } else {
+        while cur > 0u64 {
+            tmp[n] = (0x30u64 + (cur % 10u64)).to_u8()
+            cur /= 10u64
+            n += 1u64
+        }
+    }
+    if pos + n > out.len() {
+        fail .BufferTooSmall { needed: pos + n, available: out.len() }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        out[pos + i] = tmp[n - 1u64 - i]
+        i += 1u64
+    }
+    pos + n
+}
+
+/// Format an [[AlpmVersionView]] canonically into a caller-provided byte buffer
+/// with **0 heap allocations**, returning the number of bytes written.
+@inline
+pub fn format_version_into(v: AlpmVersionView, src: [u8], mut out: [u8]) -> u64 fails { AlpmError } {
+    let pos: u64 = 0u64
+    if v.has_epoch() {
+        pos = write_u64_into(v.epoch_val, mut out, pos)?
+        if pos >= out.len() {
+            fail .BufferTooSmall { needed: pos + 1u64, available: out.len() }
+        }
+        out[pos] = 0x3Au8
+        pos += 1u64
+    }
+    let pv: [u8] = v.pkgver.slice(src)
+    let pv_len: u64 = pv.len()
+    if pos + pv_len > out.len() {
+        fail .BufferTooSmall { needed: pos + pv_len, available: out.len() }
+    }
+    let i: u64 = 0u64
+    while i < pv_len {
+        out[pos + i] = pv[i]
+        i += 1u64
+    }
+    pos += pv_len
+    if v.is_full() {
+        if pos >= out.len() {
+            fail .BufferTooSmall { needed: pos + 1u64, available: out.len() }
+        }
+        out[pos] = 0x2Du8
+        pos += 1u64
+        pos = write_u64_into(v.pkgrel_major_val, mut out, pos)?
+        if v.has_pkgrel_minor() {
+            if pos >= out.len() {
+                fail .BufferTooSmall { needed: pos + 1u64, available: out.len() }
+            }
+            out[pos] = 0x2Eu8
+            pos += 1u64
+            pos = write_u64_into(v.pkgrel_minor_val, mut out, pos)?
+        }
+    }
+    pos
+}
+
+/// Owned representation of an ALPM version `[epoch:]pkgver[-pkgrel]`.
+@derive(Eq, Show)
+pub struct AlpmVersion {
+    pub epoch: Option<u64>
+    pub pkgver: str
+    pub pkgrel_major: Option<u64>
+    pub pkgrel_minor: Option<u64>
+}
+
+/// Construct an owned [[AlpmVersion]] from an [[AlpmVersionView]] and source buffer.
+pub fn AlpmVersion.from_view(v: AlpmVersionView, src: [u8]) -> AlpmVersion fails { AlpmError } {
+    let pv: str = std.text.from_utf8_slice(v.pkgver.slice(src)) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: v.pkgver.start },
+    }
+    let (maj, min_v): (Option<u64>, Option<u64>) = if v.is_full() {
+        let m: Option<u64> = if v.has_pkgrel_minor() { .Some(v.pkgrel_minor_val) } else { .None }
+        (.Some(v.pkgrel_major_val), m)
+    } else {
+        (.None, .None)
+    }
+    AlpmVersion {
+        epoch: v.epoch(),
+        pkgver: pv,
+        pkgrel_major: maj,
+        pkgrel_minor: min_v,
+    }
+}
+
+/// Parse an owned [[AlpmVersion]] (`[epoch:]pkgver[-pkgrel]`).
+pub fn AlpmVersion.parse(s: str) -> AlpmVersion fails { AlpmError } {
+    let v: AlpmVersionView = parse_version_view(s)?
+    AlpmVersion.from_view(v, s)?
+}
+
+/// Parse an owned full [[AlpmVersion]] (`[epoch:]pkgver-pkgrel`, mandatory `pkgrel`).
+pub fn AlpmVersion.parse_full(s: str) -> AlpmVersion fails { AlpmError } {
+    let v: AlpmVersionView = parse_full_version_view(s)?
+    AlpmVersion.from_view(v, s)?
+}
+
+/// Return explicit epoch or `0` when omitted.
+@inline(always)
+pub fn AlpmVersion.epoch_or_zero(v: AlpmVersion) -> u64 {
+    if v.epoch is .Some(e) { e } else { 0u64 }
+}
+
+/// Return `true` when `v` carries a `pkgrel`.
+@inline(always)
+pub fn AlpmVersion.is_full(v: AlpmVersion) -> bool {
+    v.pkgrel_major.is_some()
+}
+
+/// Compare two owned [[AlpmVersion]] values using official `vercmp` semantics.
+pub fn AlpmVersion.vercmp(a: AlpmVersion, b: AlpmVersion) -> Ordering {
+    let ea: u64 = a.epoch_or_zero()
+    let eb: u64 = b.epoch_or_zero()
+    if ea != eb {
+        return if ea < eb { .Less } else { .Greater }
+    }
+    let po: Ordering = vercmp_pkgver_bytes(a.pkgver, b.pkgver)
+    if po != .Equal {
+        return po
+    }
+    match (a.pkgrel_major, b.pkgrel_major) {
+        (.Some(ma), .Some(mb)) => {
+            if ma != mb {
+                return if ma < mb { .Less } else { .Greater }
+            }
+            match (a.pkgrel_minor, b.pkgrel_minor) {
+                (.None, .None) => .Equal,
+                (.None, .Some(_)) => .Less,
+                (.Some(_), .None) => .Greater,
+                (.Some(na), .Some(nb)) => if na < nb { .Less } else if na > nb { .Greater } else { .Equal },
+            }
+        },
+        _ => .Equal,
+    }
+}
+
+/// Strict total-order comparison matching `alpm-types` (`None < Some(_)` for `pkgrel`).
+pub fn AlpmVersion.cmp_strict(a: AlpmVersion, b: AlpmVersion) -> Ordering {
+    let ea: u64 = a.epoch_or_zero()
+    let eb: u64 = b.epoch_or_zero()
+    if ea != eb {
+        return if ea < eb { .Less } else { .Greater }
+    }
+    let po: Ordering = vercmp_pkgver_bytes(a.pkgver, b.pkgver)
+    if po != .Equal {
+        return po
+    }
+    match (a.pkgrel_major, b.pkgrel_major) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Less,
+        (.Some(_), .None) => .Greater,
+        (.Some(ma), .Some(mb)) => {
+            if ma != mb {
+                return if ma < mb { .Less } else { .Greater }
+            }
+            match (a.pkgrel_minor, b.pkgrel_minor) {
+                (.None, .None) => .Equal,
+                (.None, .Some(_)) => .Less,
+                (.Some(_), .None) => .Greater,
+                (.Some(na), .Some(nb)) => if na < nb { .Less } else if na > nb { .Greater } else { .Equal },
+            }
+        },
+    }
+}
+
+/// Return `true` when `a` and `b` compare equal under `vercmp`.
+pub fn AlpmVersion.eq_alpm(a: AlpmVersion, b: AlpmVersion) -> bool {
+    a.vercmp(b) == .Equal
+}
+
+/// Append canonical representation of `v` into `buf`.
+pub fn AlpmVersion.push_into(v: AlpmVersion, mut buf: std.bytes.Bytes) {
+    if v.epoch is .Some(e) {
+        buf.push_u64(e)
+        buf.push_byte(0x3Au8)
+    }
+    buf.push_str(v.pkgver)
+    if v.pkgrel_major is .Some(maj) {
+        buf.push_byte(0x2Du8)
+        buf.push_u64(maj)
+        if v.pkgrel_minor is .Some(min_v) {
+            buf.push_byte(0x2Eu8)
+            buf.push_u64(min_v)
+        }
+    }
+}
+
+/// Format `v` into its canonical `[epoch:]pkgver[-pkgrel]` string.
+pub fn AlpmVersion.to_str(v: AlpmVersion) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v.pkgver.len() + 16u64)
+    v.push_into(mut buf)
+    buf.into_str_lossy()
+}

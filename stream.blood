@@ -1,0 +1,660 @@
+/// Zero-allocation SIMD streaming scanner, line iterator (`PkgInfoLineIter`),
+/// summary scanner (`scan_pkginfo_summary`), single-file FNV-1a folder
+/// (`fold_pkginfo_stream`), and `"ALP1"` multi-package bundle folder
+/// (`fold_pkginfo_bundle_counted`) for Arch Linux `.PKGINFO` v1/v2 & `.BUILDINFO`.
+///
+/// Every public type and function in this module is `@derive(Copy)` and runs
+/// with **0 heap allocations** (proven under `@budget(max_heap_allocs: 0)` in
+/// the Blood BIR VM) using SIMD `std.bytes.find_byte` and `std.bytes.is_valid_utf8`.
+namespace alpm_pkg
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline
+@overflow(wrap)
+priv fn fnv_fold_bytes(h0: u64, bs: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        h = (h ^ bs[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_fold_str(h0: u64, bs: [u8]) -> u64 {
+    fnv_fold_bytes(fnv_mix(h0, bs.len()), bs)
+}
+
+@inline(always)
+priv fn ord_code(o: Ordering) -> u64 {
+    match o {
+        .Less => 1u64,
+        .Equal => 2u64,
+        .Greater => 3u64,
+    }
+}
+
+/// Find end of line starting at `pos` inside `[pos, end)`, excluding `\r\n` / `\n`.
+@inline(always)
+priv fn scan_line_bounds(data: [u8], pos: u64, end: u64) -> (u64, u64) {
+    let nl: u64 = std.bytes.find_byte(data, pos, end, 0x0Au8)
+    let line_end: u64 = if nl > pos && data[nl - 1u64] == 0x0Du8 { nl - 1u64 } else { nl }
+    let next_p: u64 = if nl < end { nl + 1u64 } else { end }
+    (line_end, next_p)
+}
+
+/// Zero-allocation byte-span view of one `key = value` line in `.PKGINFO` / `.BUILDINFO`.
+@derive(Copy, Eq, Show)
+pub struct KvLineSpan {
+    pub key: Span
+    pub value: Span
+    pub line: Span
+}
+
+/// Zero-allocation streaming iterator over `key = value` lines in `.PKGINFO` / `.BUILDINFO`.
+///
+/// Skips blank/whitespace-only lines and `#` comment lines; enforces the strict
+/// `alpm-parsers::custom_ini` `" = "` delimiter (a `'='` surrounded by single spaces).
+@derive(Copy, Eq, Show)
+pub struct PkgInfoLineIter {
+    pub pos: u64
+    pub end: u64
+}
+
+/// Construct a [[PkgInfoLineIter]] over `data[start..end)`.
+@inline(always)
+pub fn PkgInfoLineIter.range(start: u64, end: u64) -> PkgInfoLineIter {
+    PkgInfoLineIter { pos: start, end: end }
+}
+
+/// Construct a [[PkgInfoLineIter]] over all bytes of `data`.
+@inline(always)
+pub fn PkgInfoLineIter.new(data: [u8]) -> PkgInfoLineIter {
+    PkgInfoLineIter { pos: 0u64, end: data.len() }
+}
+
+/// Yield the next `key = value` [[KvLineSpan]] from `data` with **0 heap allocations**.
+@inline
+pub fn PkgInfoLineIter.next(mut it: PkgInfoLineIter, data: [u8]) -> Option<KvLineSpan> fails { AlpmError } {
+    let lim: u64 = if it.end <= data.len() { it.end } else { data.len() }
+    while it.pos < lim {
+        let line_start: u64 = it.pos
+        let (line_end, next_p): (u64, u64) = scan_line_bounds(data, line_start, lim)
+        it.pos = next_p
+
+        // Skip leading horizontal spaces/tabs (matching custom_ini `newlines`).
+        let p: u64 = line_start
+        while p < line_end && (data[p] == 0x20u8 || data[p] == 0x09u8) {
+            p += 1u64
+        }
+        if p >= line_end {
+            continue
+        }
+        // Comment line `# ...`.
+        if data[p] == 0x23u8 {
+            continue
+        }
+
+        // Key runs until `' '` or `'='`.
+        let k_start: u64 = p
+        while p < line_end && data[p] != 0x20u8 && data[p] != 0x3Du8 {
+            p += 1u64
+        }
+        let k_end: u64 = p
+        if k_end == k_start {
+            fail .Syntax { kind: .EmptyKey, offset: k_start }
+        }
+        // Expect exact `" = "` delimiter.
+        if p + 3u64 > line_end
+            || data[p] != 0x20u8
+            || data[p + 1u64] != 0x3Du8
+            || data[p + 2u64] != 0x20u8
+        {
+            fail .Syntax { kind: .MissingDelimiter, offset: p }
+        }
+        let v_start: u64 = p + 3u64
+        return .Some(KvLineSpan {
+            key: Span.new(k_start, k_end),
+            value: Span.new(v_start, line_end),
+            line: Span.new(line_start, line_end),
+        })
+    }
+    .None
+}
+
+/// `.PKGINFO` schema version (`V1` without `xdata`, `V2` with `xdata = pkgtype=...`).
+@derive(Copy, Eq, Show)
+pub enum PkgInfoSchema {
+    V1
+    V2
+}
+
+/// Zero-allocation validated summary of a single `.PKGINFO` file.
+@derive(Eq, Show)
+pub struct PkgInfoSummary {
+    pub schema: PkgInfoSchema
+    pub pkg_type: Option<PackageType>
+    pub field_count: u64
+    pub pkgname: Span
+    pub pkgbase: Span
+    pub pkgver: AlpmVersionView
+    pub builddate: i64
+    pub size: u64
+    pub arch: ArchTag
+    pub license_count: u64
+    pub replaces_count: u64
+    pub group_count: u64
+    pub conflict_count: u64
+    pub provides_count: u64
+    pub backup_count: u64
+    pub depend_count: u64
+    pub optdepend_count: u64
+    pub makedepend_count: u64
+    pub checkdepend_count: u64
+    pub xdata_count: u64
+}
+
+/// Fold a normalized `OptionalDependencyView` into `h`, matching `alpm-types`'s
+/// `OptionalDependency::to_string()` byte-for-byte with **0 heap allocations**.
+@inline
+@overflow(wrap)
+priv fn fnv_fold_optdepend_view(h0: u64, data: [u8], val_span: Span, ov: OptionalDependencyView) -> u64 {
+    if ov.description is .Some(desc) {
+        // Compute exact relation end (before ':' delimiter).
+        let rel_end: u64 = std.bytes.find_byte(data, ov.relation.name.start, desc.start, 0x3Au8)
+        let rel_len: u64 = if rel_end < desc.start {
+            // Walk back to the ':' right before the whitespace preceding `desc`.
+            let c: u64 = desc.start
+            while c > ov.relation.name.start && (data[c - 1u64] == 0x20u8 || data[c - 1u64] == 0x09u8) {
+                c -= 1u64
+            }
+            if c > ov.relation.name.start && data[c - 1u64] == 0x3Au8 {
+                (c - 1u64) - ov.relation.name.start
+            } else {
+                val_span.len()
+            }
+        } else {
+            val_span.len()
+        }
+        let rel_bs: [u8] = data[ov.relation.name.start..ov.relation.name.start + rel_len]
+        let desc_bs: [u8] = desc.slice(data)
+        let total_len: u64 = rel_bs.len() + 2u64 + desc_bs.len()
+        let h: u64 = fnv_mix(h0, total_len)
+        h = fnv_fold_bytes(h, rel_bs)
+        h = fnv_mix(h, 0x3Au64)
+        h = fnv_mix(h, 0x20u64)
+        fnv_fold_bytes(h, desc_bs)
+    } else {
+        // Strip trailing `:   ` if present.
+        let end: u64 = val_span.end
+        while end > val_span.start && (data[end - 1u64] == 0x20u8 || data[end - 1u64] == 0x09u8) {
+            end -= 1u64
+        }
+        if end > val_span.start && data[end - 1u64] == 0x3Au8 {
+            end -= 1u64
+        }
+        fnv_fold_str(h0, data[val_span.start..end])
+    }
+}
+
+/// Fold a `PackageDescription` normalized byte-for-byte with `alpm-types::PackageDescription`:
+/// trims leading/trailing ASCII whitespace, replaces `\t`/`\n`/`\r` with `' '`,
+/// and collapses consecutive spaces into a single `' '` — all with **0 heap allocations**.
+@inline
+@overflow(wrap)
+priv fn fnv_fold_pkgdesc(h0: u64, data: [u8], span: Span) -> u64 {
+    let trimmed: Span = trim_ascii_span(data, span.start, span.end)
+    // Pass 1: compute exact normalized byte length.
+    let norm_len: u64 = 0u64
+    let prev_space: bool = false
+    let i: u64 = trimmed.start
+    while i < trimmed.end {
+        let b: u8 = data[i]
+        let is_sp: bool = b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+        if is_sp {
+            if !prev_space {
+                norm_len += 1u64
+                prev_space = true
+            }
+        } else {
+            norm_len += 1u64
+            prev_space = false
+        }
+        i += 1u64
+    }
+    // Pass 2: fold normalized bytes.
+    let h: u64 = fnv_mix(h0, norm_len)
+    prev_space = false
+    i = trimmed.start
+    while i < trimmed.end {
+        let b: u8 = data[i]
+        let is_sp: bool = b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+        if is_sp {
+            if !prev_space {
+                h = fnv_mix(h, 0x20u64)
+                prev_space = true
+            }
+        } else {
+            h = fnv_mix(h, b.to_u64())
+            prev_space = false
+        }
+        i += 1u64
+    }
+    h
+}
+
+/// Core zero-allocation single-pass validator + FNV-1a folder over one `.PKGINFO`
+/// at `data[start..end)`.
+@inline
+@overflow(wrap)
+priv fn scan_and_fold_pkginfo_slice(
+    data: [u8],
+    start: u64,
+    end: u64,
+    has_prev: bool,
+    prev_ver: AlpmVersionView,
+    ref0: AlpmVersionView,
+    ref0_buf: [u8],
+    ref1: AlpmVersionView,
+    ref1_buf: [u8],
+    ref2: AlpmVersionView,
+    ref2_buf: [u8],
+    do_vercmp: bool,
+) -> (PkgInfoSummary, u64, u64, u64, u64) fails { AlpmError } {
+    if !std.bytes.is_valid_utf8(data[start..end]) {
+        fail .InvalidUtf8 { offset: start }
+    }
+
+    let has_pkgname: bool = false
+    let pkgname_span: Span = Span.empty(start)
+    let has_pkgbase: bool = false
+    let pkgbase_span: Span = Span.empty(start)
+    let has_pkgver: bool = false
+    let pkgver_view: AlpmVersionView = AlpmVersionView.empty(start)
+    let has_pkgdesc: bool = false
+    let pkgdesc_span: Span = Span.empty(start)
+    let has_url: bool = false
+    let url_span: Span = Span.empty(start)
+    let has_builddate: bool = false
+    let builddate_val: i64 = 0i64
+    let has_packager: bool = false
+    let packager_view: PackagerView = PackagerView { name: Span.empty(start), email: Span.empty(start) }
+    let has_size: bool = false
+    let size_val: u64 = 0u64
+    let has_arch: bool = false
+    let arch_span: Span = Span.empty(start)
+    let arch_tag: ArchTag = .Any
+
+    let n_license: u64 = 0u64
+    let h_license: u64 = FNV_OFFSET
+    let n_replaces: u64 = 0u64
+    let h_replaces: u64 = FNV_OFFSET
+    let n_group: u64 = 0u64
+    let h_group: u64 = FNV_OFFSET
+    let n_conflict: u64 = 0u64
+    let h_conflict: u64 = FNV_OFFSET
+    let n_provides: u64 = 0u64
+    let h_provides: u64 = FNV_OFFSET
+    let n_backup: u64 = 0u64
+    let h_backup: u64 = FNV_OFFSET
+    let n_depend: u64 = 0u64
+    let h_depend: u64 = FNV_OFFSET
+    let n_optdepend: u64 = 0u64
+    let h_optdepend: u64 = FNV_OFFSET
+    let n_makedepend: u64 = 0u64
+    let h_makedepend: u64 = FNV_OFFSET
+    let n_checkdepend: u64 = 0u64
+    let h_checkdepend: u64 = FNV_OFFSET
+    let n_xdata: u64 = 0u64
+    let h_xdata: u64 = FNV_OFFSET
+    let pkg_type: Option<PackageType> = .None
+
+    let it: PkgInfoLineIter = PkgInfoLineIter.range(start, end)
+    while true {
+        let maybe_line: Option<KvLineSpan> = it.next(data)?
+        let .Some(kv) = maybe_line else { break }
+        let k: [u8] = kv.key.slice(data)
+        let klen: u64 = k.len()
+        let v: [u8] = kv.value.slice(data)
+
+        // Dispatch by key length & first byte to avoid unnecessary comparisons.
+        if klen == 7u64 && std.bytes.eq(k, "pkgname") {
+            if has_pkgname { fail .DuplicateField { offset: kv.key.start } }
+            validate_name_span(data, kv.value)?
+            has_pkgname = true
+            pkgname_span = kv.value
+        } else if klen == 7u64 && std.bytes.eq(k, "pkgbase") {
+            if has_pkgbase { fail .DuplicateField { offset: kv.key.start } }
+            validate_name_span(data, kv.value)?
+            has_pkgbase = true
+            pkgbase_span = kv.value
+        } else if klen == 6u64 && std.bytes.eq(k, "pkgver") {
+            if has_pkgver { fail .DuplicateField { offset: kv.key.start } }
+            pkgver_view = parse_full_version_view_span(data, kv.value)?
+            has_pkgver = true
+        } else if klen == 7u64 && std.bytes.eq(k, "pkgdesc") {
+            if has_pkgdesc { fail .DuplicateField { offset: kv.key.start } }
+            has_pkgdesc = true
+            pkgdesc_span = kv.value
+        } else if klen == 3u64 && std.bytes.eq(k, "url") {
+            if has_url { fail .DuplicateField { offset: kv.key.start } }
+            validate_url_span(data, kv.value)?
+            has_url = true
+            url_span = kv.value
+        } else if klen == 9u64 && std.bytes.eq(k, "builddate") {
+            if has_builddate { fail .DuplicateField { offset: kv.key.start } }
+            builddate_val = parse_builddate_span(data, kv.value)?
+            has_builddate = true
+        } else if klen == 8u64 && std.bytes.eq(k, "packager") {
+            if has_packager { fail .DuplicateField { offset: kv.key.start } }
+            packager_view = parse_packager_view_span(data, kv.value)?
+            has_packager = true
+        } else if klen == 4u64 && std.bytes.eq(k, "size") {
+            if has_size { fail .DuplicateField { offset: kv.key.start } }
+            size_val = parse_size_span(data, kv.value)?
+            has_size = true
+        } else if klen == 4u64 && std.bytes.eq(k, "arch") {
+            if has_arch { fail .DuplicateField { offset: kv.key.start } }
+            arch_tag = parse_arch_tag_span(data, kv.value)?
+            has_arch = true
+            arch_span = kv.value
+        } else if klen == 6u64 && std.bytes.eq(k, "depend") {
+            let _ = parse_relation_or_soname_view_span(data, kv.value)?
+            n_depend += 1u64
+            h_depend = fnv_fold_str(h_depend, v)
+        } else if klen == 9u64 && std.bytes.eq(k, "optdepend") {
+            let ov: OptionalDependencyView = parse_optdepend_view_span(data, kv.value)?
+            n_optdepend += 1u64
+            h_optdepend = fnv_fold_optdepend_view(h_optdepend, data, kv.value, ov)
+        } else if klen == 8u64 && std.bytes.eq(k, "provides") {
+            let _ = parse_relation_or_soname_view_span(data, kv.value)?
+            n_provides += 1u64
+            h_provides = fnv_fold_str(h_provides, v)
+        } else if klen == 8u64 && std.bytes.eq(k, "conflict") {
+            let _ = parse_relation_view_span(data, kv.value)?
+            n_conflict += 1u64
+            h_conflict = fnv_fold_str(h_conflict, v)
+        } else if klen == 8u64 && std.bytes.eq(k, "replaces") {
+            let _ = parse_relation_view_span(data, kv.value)?
+            n_replaces += 1u64
+            h_replaces = fnv_fold_str(h_replaces, v)
+        } else if klen == 7u64 && std.bytes.eq(k, "license") {
+            n_license += 1u64
+            h_license = fnv_fold_str(h_license, v)
+        } else if klen == 5u64 && std.bytes.eq(k, "group") {
+            n_group += 1u64
+            h_group = fnv_fold_str(h_group, v)
+        } else if klen == 6u64 && std.bytes.eq(k, "backup") {
+            validate_relative_file_path_span(data, kv.value)?
+            n_backup += 1u64
+            h_backup = fnv_fold_str(h_backup, v)
+        } else if klen == 10u64 && std.bytes.eq(k, "makedepend") {
+            let _ = parse_relation_view_span(data, kv.value)?
+            n_makedepend += 1u64
+            h_makedepend = fnv_fold_str(h_makedepend, v)
+        } else if klen == 11u64 && std.bytes.eq(k, "checkdepend") {
+            let _ = parse_relation_view_span(data, kv.value)?
+            n_checkdepend += 1u64
+            h_checkdepend = fnv_fold_str(h_checkdepend, v)
+        } else if klen == 5u64 && std.bytes.eq(k, "xdata") {
+            let ev: ExtraDataEntryView = parse_xdata_entry_view_span(data, kv.value)?
+            if n_xdata == 0u64 {
+                if !ev.key.eq_bytes(data, "pkgtype") {
+                    fail .Syntax { kind: .FirstXdataNotPkgType, offset: kv.value.start }
+                }
+                let pt: PackageType = parse_package_type_bytes(ev.value.slice(data), ev.value.start)?
+                pkg_type = .Some(pt)
+            } else if ev.key.eq_bytes(data, "pkgtype") {
+                let pt: PackageType = parse_package_type_bytes(ev.value.slice(data), ev.value.start)?
+                pkg_type = .Some(pt)
+            }
+            n_xdata += 1u64
+            h_xdata = fnv_fold_str(fnv_fold_str(h_xdata, ev.key.slice(data)), ev.value.slice(data))
+        } else {
+            fail .UnknownField { offset: kv.key.start }
+        }
+    }
+
+    if !has_pkgname || !has_pkgbase || !has_pkgver || !has_pkgdesc || !has_url
+        || !has_builddate || !has_packager || !has_size || !has_arch
+    {
+        fail .MissingField { offset: start }
+    }
+
+    let is_v2: u64 = if n_xdata > 0u64 { 1u64 } else { 0u64 }
+    let schema: PkgInfoSchema = if n_xdata > 0u64 { .V2 } else { .V1 }
+    let total_fields: u64 = 9u64 + n_license + n_replaces + n_group + n_conflict + n_provides
+        + n_backup + n_depend + n_optdepend + n_makedepend + n_checkdepend + n_xdata
+
+    // Canonical FNV-1a fold matching `alpm-pkginfo::PackageInfo` field order.
+    let hp: u64 = FNV_OFFSET
+    hp = fnv_mix(hp, is_v2)
+    hp = fnv_fold_str(hp, pkgname_span.slice(data))
+    hp = fnv_fold_str(hp, pkgbase_span.slice(data))
+
+    let has_epoch: u64 = if pkgver_view.has_epoch() { 1u64 } else { 0u64 }
+    hp = fnv_mix(hp, has_epoch)
+    hp = fnv_mix(hp, pkgver_view.epoch_or_zero())
+    hp = fnv_fold_str(hp, pkgver_view.pkgver.slice(data))
+    let rel_maj: u64 = pkgver_view.pkgrel_major_val
+    let has_min: u64 = if pkgver_view.has_pkgrel_minor() { 1u64 } else { 0u64 }
+    let rel_min: u64 = pkgver_view.pkgrel_minor_val
+    hp = fnv_mix(hp, rel_maj)
+    hp = fnv_mix(hp, has_min)
+    hp = fnv_mix(hp, rel_min)
+
+    let ver_lt: u64 = 0u64
+    let ver_eq: u64 = 0u64
+    let ver_gt: u64 = 0u64
+
+    if do_vercmp {
+        if has_prev {
+            let op: Ordering = vercmp_views(pkgver_view, data, prev_ver, data)
+            hp = fnv_mix(hp, ord_code(op))
+            match op {
+                .Less => ver_lt += 1u64,
+                .Equal => ver_eq += 1u64,
+                .Greater => ver_gt += 1u64,
+            }
+        }
+        let o0: Ordering = vercmp_views(pkgver_view, data, ref0, ref0_buf)
+        hp = fnv_mix(hp, ord_code(o0))
+        match o0 {
+            .Less => ver_lt += 1u64,
+            .Equal => ver_eq += 1u64,
+            .Greater => ver_gt += 1u64,
+        }
+        let o1: Ordering = vercmp_views(pkgver_view, data, ref1, ref1_buf)
+        hp = fnv_mix(hp, ord_code(o1))
+        match o1 {
+            .Less => ver_lt += 1u64,
+            .Equal => ver_eq += 1u64,
+            .Greater => ver_gt += 1u64,
+        }
+        let o2: Ordering = vercmp_views(pkgver_view, data, ref2, ref2_buf)
+        hp = fnv_mix(hp, ord_code(o2))
+        match o2 {
+            .Less => ver_lt += 1u64,
+            .Equal => ver_eq += 1u64,
+            .Greater => ver_gt += 1u64,
+        }
+    }
+
+    hp = fnv_fold_pkgdesc(hp, data, pkgdesc_span)
+    hp = fnv_fold_str(hp, url_span.slice(data))
+    hp = fnv_mix(hp, builddate_val.to_u64())
+    hp = fnv_fold_str(hp, packager_view.name.slice(data))
+    hp = fnv_fold_str(hp, packager_view.email.slice(data))
+    hp = fnv_mix(hp, size_val)
+    hp = fnv_fold_str(hp, arch_span.slice(data))
+
+    hp = fnv_mix(hp, n_license)
+    hp = fnv_mix(hp, h_license)
+    hp = fnv_mix(hp, n_replaces)
+    hp = fnv_mix(hp, h_replaces)
+    hp = fnv_mix(hp, n_group)
+    hp = fnv_mix(hp, h_group)
+    hp = fnv_mix(hp, n_conflict)
+    hp = fnv_mix(hp, h_conflict)
+    hp = fnv_mix(hp, n_provides)
+    hp = fnv_mix(hp, h_provides)
+    hp = fnv_mix(hp, n_backup)
+    hp = fnv_mix(hp, h_backup)
+    hp = fnv_mix(hp, n_depend)
+    hp = fnv_mix(hp, h_depend)
+    hp = fnv_mix(hp, n_optdepend)
+    hp = fnv_mix(hp, h_optdepend)
+    hp = fnv_mix(hp, n_makedepend)
+    hp = fnv_mix(hp, h_makedepend)
+    hp = fnv_mix(hp, n_checkdepend)
+    hp = fnv_mix(hp, h_checkdepend)
+    hp = fnv_mix(hp, n_xdata)
+    hp = fnv_mix(hp, h_xdata)
+
+    let summary: PkgInfoSummary = PkgInfoSummary {
+        schema: schema,
+        pkg_type: pkg_type,
+        field_count: total_fields,
+        pkgname: pkgname_span,
+        pkgbase: pkgbase_span,
+        pkgver: pkgver_view,
+        builddate: builddate_val,
+        size: size_val,
+        arch: arch_tag,
+        license_count: n_license,
+        replaces_count: n_replaces,
+        group_count: n_group,
+        conflict_count: n_conflict,
+        provides_count: n_provides,
+        backup_count: n_backup,
+        depend_count: n_depend,
+        optdepend_count: n_optdepend,
+        makedepend_count: n_makedepend,
+        checkdepend_count: n_checkdepend,
+        xdata_count: n_xdata,
+    }
+    (summary, hp, ver_lt, ver_eq, ver_gt)
+}
+
+/// Scan and validate a single `.PKGINFO` v1/v2 buffer into a [[PkgInfoSummary]]
+/// with **0 heap allocations** (`@budget(max_heap_allocs: 0)`).
+@inline
+pub fn scan_pkginfo_summary(data: [u8]) -> PkgInfoSummary fails { AlpmError } {
+    let dummy: AlpmVersionView = AlpmVersionView.empty(0u64)
+    let (summary, _, _, _, _): (PkgInfoSummary, u64, u64, u64, u64) = scan_and_fold_pkginfo_slice(
+        data, 0u64, data.len(), false, dummy, dummy, data, dummy, data, dummy, data, false
+    )?
+    summary
+}
+
+/// Validate a single `.PKGINFO` v1/v2 buffer and fold its canonical fields into
+/// `init` via FNV-1a 64-bit with **0 heap allocations** (`@budget(max_heap_allocs: 0)`).
+@inline
+@overflow(wrap)
+pub fn fold_pkginfo_stream(data: [u8], init: u64) -> u64 fails { AlpmError } {
+    let dummy: AlpmVersionView = AlpmVersionView.empty(0u64)
+    let (summary, hp, _, _, _): (PkgInfoSummary, u64, u64, u64, u64) = scan_and_fold_pkginfo_slice(
+        data, 0u64, data.len(), false, dummy, dummy, data, dummy, data, dummy, data, false
+    )?
+    let h: u64 = fnv_mix(init, summary.field_count)
+    fnv_mix(h, hp)
+}
+
+/// Read little-endian `u32` at `data[pos..pos+4]`.
+@inline(always)
+priv fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64()
+        | (data[pos + 1u64].to_u64() << 8u64)
+        | (data[pos + 2u64].to_u64() << 16u64)
+        | (data[pos + 3u64].to_u64() << 24u64)
+}
+
+/// Stream-parse and validate an `"ALP1"` binary bundle of `.PKGINFO` v1/v2 files,
+/// executing `vercmp` against the previous package and three fixed reference versions
+/// (`1.0a-1`, `1.0-1`, `1:2.0.0-1.2`) and folding all structured fields + orderings
+/// into an FNV-1a 64-bit checksum with **0 heap allocations** (`@budget(max_heap_allocs: 0)`).
+///
+/// Returns `(checksum, pkg_count)`.
+@inline
+@overflow(wrap)
+pub fn fold_pkginfo_bundle_counted(data: [u8], init: u64) -> (u64, u64) fails { AlpmError } {
+    let total_len: u64 = data.len()
+    if total_len < 8u64 {
+        fail .InvalidBundle { offset: 0u64 }
+    }
+    if data[0u64] != 0x41u8 || data[1u64] != 0x4Cu8 || data[2u64] != 0x50u8 || data[3u64] != 0x31u8 {
+        fail .InvalidBundle { offset: 0u64 }
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    if count == 0u64 {
+        fail .InvalidBundle { offset: 4u64 }
+    }
+
+    let ref0_s: str = "1.0a-1"
+    let ref1_s: str = "1.0-1"
+    let ref2_s: str = "1:2.0.0-1.2"
+    let ref0: AlpmVersionView = parse_full_version_view(ref0_s)?
+    let ref1: AlpmVersionView = parse_full_version_view(ref1_s)?
+    let ref2: AlpmVersionView = parse_full_version_view(ref2_s)?
+
+    let pos: u64 = 8u64
+    let h: u64 = init
+    let v2_count: u64 = 0u64
+    let total_fields: u64 = 0u64
+    let ver_lt: u64 = 0u64
+    let ver_eq: u64 = 0u64
+    let ver_gt: u64 = 0u64
+    let has_prev: bool = false
+    let prev_ver: AlpmVersionView = ref0
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 4u64 > total_len {
+            fail .InvalidBundle { offset: pos }
+        }
+        let rec_len: u64 = read_u32_le(data, pos)
+        pos += 4u64
+        if rec_len == 0u64 || pos + rec_len > total_len {
+            fail .InvalidBundle { offset: pos }
+        }
+        let rec_end: u64 = pos + rec_len
+        let (summary, hp, lt, eq, gt): (PkgInfoSummary, u64, u64, u64, u64) = scan_and_fold_pkginfo_slice(
+            data, pos, rec_end, has_prev, prev_ver, ref0, ref0_s, ref1, ref1_s, ref2, ref2_s, true
+        )?
+        if summary.schema == .V2 {
+            v2_count += 1u64
+        }
+        total_fields += summary.field_count
+        ver_lt += lt
+        ver_eq += eq
+        ver_gt += gt
+        has_prev = true
+        prev_ver = summary.pkgver
+        h = fnv_mix(h, hp)
+        pos = rec_end
+        idx += 1u64
+    }
+
+    if pos != total_len {
+        fail .InvalidBundle { offset: pos }
+    }
+
+    h = fnv_mix(h, count)
+    h = fnv_mix(h, v2_count)
+    h = fnv_mix(h, total_fields)
+    h = fnv_mix(h, ver_lt)
+    h = fnv_mix(h, ver_eq)
+    h = fnv_mix(h, ver_gt)
+    (h, count)
+}

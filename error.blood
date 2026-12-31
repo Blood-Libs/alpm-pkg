@@ -1,0 +1,337 @@
+/// Core byte spans (`Span`), 1-based source positions (`Position`), ASCII
+/// helpers, and typed error taxonomy (`AlpmError`) for `alpm_pkg`.
+///
+/// Every type in this module is `@derive(Copy, Eq, Show)` so streaming
+/// `.PKGINFO`/`.BUILDINFO`/`.SRCINFO` scanning, zero-allocation `vercmp`
+/// comparisons, relation parsing, and fixed-buffer formatting execute with
+/// **0 heap allocations** (`@budget(max_heap_allocs: 0)`).
+namespace alpm_pkg
+
+/// Compact byte range `[start, end)` within a source `[u8]` buffer.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Construct a new [[Span]] covering `[start, end)`.
+@inline(always)
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start: start, end: end }
+}
+
+/// Construct an empty [[Span]] at `offset`.
+@inline(always)
+pub fn Span.empty(offset: u64) -> Span {
+    Span { start: offset, end: offset }
+}
+
+/// Byte length of `s`.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end > s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Return `true` when `s` is empty.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrow the subslice covered by `s` inside `data`.
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if s.start <= n { s.start } else { n }
+    let b: u64 = if s.end <= n { s.end } else { n }
+    if b <= a { data[a..a] } else { data[a..b] }
+}
+
+/// Compare the bytes covered by `s` inside `data` against `target` exactly.
+@inline
+pub fn Span.eq_bytes(s: Span, data: [u8], target: [u8]) -> bool {
+    std.bytes.eq(s.slice(data), target)
+}
+
+/// Convert an ASCII uppercase byte `'A'..='Z'` to lowercase.
+@inline(always)
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+}
+
+/// Compare two byte slices for ASCII case-insensitive equality with 0 allocs.
+@inline
+pub fn eq_ignore_ascii_case_bytes(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Compare the bytes covered by `s` inside `data` against `target`
+/// case-insensitively (ASCII).
+@inline
+pub fn Span.eq_ignore_ascii_case(s: Span, data: [u8], target: [u8]) -> bool {
+    eq_ignore_ascii_case_bytes(s.slice(data), target)
+}
+
+/// 1-based line and column source position.
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub line: u64
+    pub column: u64
+}
+
+/// Construct a 1-based [[Position]].
+@inline(always)
+pub fn Position.new(line: u64, column: u64) -> Position {
+    Position { line: line, column: column }
+}
+
+/// Initial source position (`line = 1`, `column = 1`).
+@inline(always)
+pub fn Position.start() -> Position {
+    Position { line: 1u64, column: 1u64 }
+}
+
+/// Format `pos` as `"line:column"`.
+pub fn Position.to_str(pos: Position) -> str {
+    "${pos.line}:${pos.column}"
+}
+
+/// Compute 1-based `(line, column)` at byte `offset` inside `data`
+/// (called lazily on error paths only).
+@inline
+pub fn position_at(data: [u8], offset: u64) -> Position {
+    let lim: u64 = if offset <= data.len() { offset } else { data.len() }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let p: u64 = 0u64
+    while p < lim {
+        let b: u8 = data[p]
+        if b < 0x80u8 {
+            if b == 0x0Au8 {
+                line += 1u64
+                col = 1u64
+            } else {
+                col += 1u64
+            }
+            p += 1u64
+        } else {
+            let dec: std.text.Decoded = std.bytes.decode_utf8_at(data, p) catch {
+                std.Malformed { .. } => {
+                    col += 1u64
+                    p += 1u64
+                    continue
+                },
+            }
+            col += 1u64
+            p += dec.len
+        }
+    }
+    Position.new(line, col)
+}
+
+/// Detailed reason for an ALPM version syntax failure (`alpm-package-version(7)`).
+@derive(Copy, Eq, Show)
+pub enum VersionErrorKind {
+    Empty
+    EmptyEpoch
+    InvalidEpochChar
+    EmptyPkgver
+    InvalidPkgverChar
+    MissingPkgrel
+    EmptyPkgrel
+    InvalidPkgrelChar
+    InvalidPkgrelMinor
+    ExtraComponent
+}
+
+/// Human-readable description of a [[VersionErrorKind]].
+@inline
+pub fn VersionErrorKind.as_str(k: VersionErrorKind) -> str {
+    match k {
+        .Empty => "empty version string",
+        .EmptyEpoch => "empty epoch before ':'",
+        .InvalidEpochChar => "non-digit character in epoch",
+        .EmptyPkgver => "empty upstream pkgver",
+        .InvalidPkgverChar => "invalid character in pkgver",
+        .MissingPkgrel => "full version requires '-pkgrel'",
+        .EmptyPkgrel => "empty pkgrel after '-'",
+        .InvalidPkgrelChar => "invalid character in pkgrel",
+        .InvalidPkgrelMinor => "invalid minor sub-release in pkgrel",
+        .ExtraComponent => "unexpected extra ':' or '-' component",
+    }
+}
+
+/// Detailed reason for a package-relation or soname syntax failure.
+@derive(Copy, Eq, Show)
+pub enum RelationErrorKind {
+    EmptyName
+    InvalidNameStart
+    InvalidNameChar
+    InvalidOperator
+    InvalidVersion
+    MissingDescriptionSpace
+    InvalidSonameSuffix
+    MissingSonameArch
+    InvalidElfArch
+    InvalidSonameV2Prefix
+    TrailingInput
+}
+
+/// Human-readable description of a [[RelationErrorKind]].
+@inline
+pub fn RelationErrorKind.as_str(k: RelationErrorKind) -> str {
+    match k {
+        .EmptyName => "empty package name",
+        .InvalidNameStart => "package name cannot start with '-' or '.'",
+        .InvalidNameChar => "invalid character in package name",
+        .InvalidOperator => "invalid version comparison operator (expected <, <=, =, >=, >)",
+        .InvalidVersion => "invalid version in version requirement",
+        .MissingDescriptionSpace => "optional dependency ':' must be followed by whitespace",
+        .InvalidSonameSuffix => "shared object name must end with '.so'",
+        .MissingSonameArch => "soname v1 requires '-32' or '-64' ELF architecture suffix",
+        .InvalidElfArch => "ELF architecture format must be '32' or '64'",
+        .InvalidSonameV2Prefix => "invalid soname v2 '<prefix>:<soname>' declaration",
+        .TrailingInput => "unexpected trailing characters in relation",
+    }
+}
+
+/// Detailed reason for a `.PKGINFO` / `.BUILDINFO` / `.SRCINFO` syntax failure.
+@derive(Copy, Eq, Show)
+pub enum SyntaxErrorKind {
+    MissingDelimiter
+    EmptyKey
+    InvalidKeyChar
+    MissingPkgBase
+    DuplicatePkgBase
+    MissingPkgName
+    FieldBeforeSection
+    InvalidArchSuffix
+    InvalidFieldValue
+    FirstXdataNotPkgType
+    InvalidPkgType
+    InvalidBuildInfoFormat
+}
+
+/// Human-readable description of a [[SyntaxErrorKind]].
+@inline
+pub fn SyntaxErrorKind.as_str(k: SyntaxErrorKind) -> str {
+    match k {
+        .MissingDelimiter => "expected ' = ' key-value delimiter",
+        .EmptyKey => "empty field key before ' = '",
+        .InvalidKeyChar => "invalid character in field key",
+        .MissingPkgBase => ".SRCINFO must begin with a 'pkgbase = ...' section",
+        .DuplicatePkgBase => ".SRCINFO cannot contain more than one 'pkgbase' section",
+        .MissingPkgName => ".SRCINFO must contain at least one 'pkgname' section",
+        .FieldBeforeSection => "field appeared before any section header",
+        .InvalidArchSuffix => "invalid architecture suffix on property key",
+        .InvalidFieldValue => "invalid value for metadata field",
+        .FirstXdataNotPkgType => "first 'xdata' entry in PKGINFOv2 must assign 'pkgtype=...'",
+        .InvalidPkgType => "invalid pkgtype (expected pkg, split, debug, or src)",
+        .InvalidBuildInfoFormat => "unsupported .BUILDINFO format version (expected 1 or 2)",
+    }
+}
+
+/// All errors raised by `alpm_pkg`.
+@derive(Copy, Eq, Show)
+pub enum AlpmError {
+    /// Input bytes are not valid UTF-8.
+    InvalidUtf8 { offset: u64 }
+    /// Invalid ALPM version string.
+    InvalidVersion { kind: VersionErrorKind, offset: u64 }
+    /// Numeric `epoch` overflowed `u64`.
+    EpochOverflow { offset: u64 }
+    /// Numeric `pkgrel` major or minor overflowed `u64`.
+    PkgrelOverflow { offset: u64 }
+    /// Invalid ALPM package name (`alpm-package-name(7)`).
+    InvalidName { offset: u64 }
+    /// Invalid package relation, optional dependency, or soname.
+    InvalidRelation { kind: RelationErrorKind, offset: u64 }
+    /// Invalid ALPM architecture string.
+    InvalidArchitecture { offset: u64 }
+    /// Invalid packager (`Name <email>`).
+    InvalidPackager { offset: u64 }
+    /// Invalid URL string.
+    InvalidUrl { offset: u64 }
+    /// Invalid `builddate` signed integer timestamp.
+    InvalidBuildDate { offset: u64 }
+    /// Invalid `size` unsigned integer byte count.
+    InvalidSize { offset: u64 }
+    /// Invalid relative or absolute file path.
+    InvalidPath { offset: u64 }
+    /// Invalid `xdata` (`key=value`) entry.
+    InvalidExtraData { offset: u64 }
+    /// Structural syntax failure in `.PKGINFO`, `.BUILDINFO`, or `.SRCINFO`.
+    Syntax { kind: SyntaxErrorKind, offset: u64 }
+    /// Unknown key encountered in strict metadata schema.
+    UnknownField { offset: u64 }
+    /// Scalar key appeared more than once.
+    DuplicateField { offset: u64 }
+    /// Required metadata field was omitted.
+    MissingField { offset: u64 }
+    /// Invalid `"ALP1"` benchmark/archive bundle framing.
+    InvalidBundle { offset: u64 }
+    /// Caller-supplied output buffer too small for zero-alloc formatting.
+    BufferTooSmall { needed: u64, available: u64 }
+}
+
+/// Byte offset associated with an [[AlpmError]] (`0` for `BufferTooSmall`).
+@inline
+pub fn AlpmError.offset(e: AlpmError) -> u64 {
+    match e {
+        .InvalidUtf8 { offset } => offset,
+        .InvalidVersion { offset, .. } => offset,
+        .EpochOverflow { offset } => offset,
+        .PkgrelOverflow { offset } => offset,
+        .InvalidName { offset } => offset,
+        .InvalidRelation { offset, .. } => offset,
+        .InvalidArchitecture { offset } => offset,
+        .InvalidPackager { offset } => offset,
+        .InvalidUrl { offset } => offset,
+        .InvalidBuildDate { offset } => offset,
+        .InvalidSize { offset } => offset,
+        .InvalidPath { offset } => offset,
+        .InvalidExtraData { offset } => offset,
+        .Syntax { offset, .. } => offset,
+        .UnknownField { offset } => offset,
+        .DuplicateField { offset } => offset,
+        .MissingField { offset } => offset,
+        .InvalidBundle { offset } => offset,
+        .BufferTooSmall { .. } => 0u64,
+    }
+}
+
+/// Format a human-readable diagnostic for `e`.
+pub fn AlpmError.message(e: AlpmError) -> str {
+    match e {
+        .InvalidUtf8 { offset } => "invalid UTF-8 at byte ${offset}",
+        .InvalidVersion { kind, offset } => "invalid ALPM version at byte ${offset}: ${kind.as_str()}",
+        .EpochOverflow { offset } => "epoch integer overflow at byte ${offset}",
+        .PkgrelOverflow { offset } => "pkgrel integer overflow at byte ${offset}",
+        .InvalidName { offset } => "invalid ALPM package name at byte ${offset}",
+        .InvalidRelation { kind, offset } => "invalid ALPM relation at byte ${offset}: ${kind.as_str()}",
+        .InvalidArchitecture { offset } => "invalid ALPM architecture at byte ${offset}",
+        .InvalidPackager { offset } => "invalid packager (expected 'Name <email>') at byte ${offset}",
+        .InvalidUrl { offset } => "invalid URL at byte ${offset}",
+        .InvalidBuildDate { offset } => "invalid builddate integer at byte ${offset}",
+        .InvalidSize { offset } => "invalid installed size integer at byte ${offset}",
+        .InvalidPath { offset } => "invalid file path at byte ${offset}",
+        .InvalidExtraData { offset } => "invalid xdata entry at byte ${offset}",
+        .Syntax { kind, offset } => "syntax error at byte ${offset}: ${kind.as_str()}",
+        .UnknownField { offset } => "unknown metadata field at byte ${offset}",
+        .DuplicateField { offset } => "duplicate scalar metadata field at byte ${offset}",
+        .MissingField { offset } => "missing required metadata field at byte ${offset}",
+        .InvalidBundle { offset } => "invalid ALP1 bundle framing at byte ${offset}",
+        .BufferTooSmall { needed, available } => "output buffer too small (needed ${needed}, available ${available})",
+    }
+}

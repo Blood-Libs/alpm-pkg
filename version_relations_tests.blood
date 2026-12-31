@@ -1,0 +1,737 @@
+/// Comprehensive tests for ALPM version parsing, official `vercmp`
+/// (`alpm_pkg_vercmp`) ordering, `PackageRelation`, `VersionRequirement`,
+/// `OptionalDependency`, `SonameV1`, `SonameV2`, `RelationOrSoname`,
+/// `Architecture`, `@budget(max_heap_allocs: 0)` proofs, `std.Tape` total-order
+/// properties, and arbitrary-byte zero-trap fuzzing.
+namespace alpm_pkg
+
+// ---------------------------------------------------------------------------
+// `@budget(max_heap_allocs: 0)` zero-alloc verification wrappers
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn za_parse_version_view(s: [u8]) -> AlpmVersionView fails { AlpmError } {
+    parse_version_view(s)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_parse_full_version_view(s: [u8]) -> AlpmVersionView fails { AlpmError } {
+    parse_full_version_view(s)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_vercmp_views(a: AlpmVersionView, ab: [u8], b: AlpmVersionView, bb: [u8]) -> Ordering {
+    vercmp_views(a, ab, b, bb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_vercmp_str(a: [u8], b: [u8]) -> Ordering fails { AlpmError } {
+    vercmp_str(a, b)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_vercmp_pkgver_bytes(a: [u8], b: [u8]) -> Ordering {
+    vercmp_pkgver_bytes(a, b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_format_version_into(v: AlpmVersionView, src: [u8], mut out: [u8]) -> u64 fails { AlpmError } {
+    format_version_into(v, src, mut out)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_parse_relation_and_satisfy(rel_s: [u8], pkg_name: [u8], pkg_ver_s: [u8]) -> bool fails { AlpmError } {
+    let rv: PackageRelationView = parse_relation_view(rel_s)?
+    let pv: AlpmVersionView = parse_version_view(pkg_ver_s)?
+    rv.satisfied_by(rel_s, pkg_name, pv, pkg_ver_s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_parse_optdepend(s: [u8]) -> bool fails { AlpmError } {
+    let ov: OptionalDependencyView = parse_optdepend_view_span(s, Span.new(0u64, s.len()))?
+    ov.description.is_some()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_parse_relation_or_soname(s: [u8]) -> u8 fails { AlpmError } {
+    let rv: RelationOrSonameView = parse_relation_or_soname_view_span(s, Span.new(0u64, s.len()))?
+    match rv {
+        .Relation(_) => 1u8,
+        .SonameV1(_) => 2u8,
+        .SonameV2(_) => 3u8,
+    }
+}
+
+priv fn assert_vercmp_pair(a: str, b: str, expected: Ordering) fails { AlpmError } {
+    let ord: Ordering = vercmp_str(a, b)?
+    assert ord == expected
+    let rev_expected: Ordering = match expected {
+        .Less => .Greater,
+        .Equal => .Equal,
+        .Greater => .Less,
+    }
+    let rev: Ordering = vercmp_str(b, a)?
+    assert rev == rev_expected
+    let code: i8 = vercmp_i8(a, b)?
+    let exp_code: i8 = match expected {
+        .Less => -1i8,
+        .Equal => 0i8,
+        .Greater => 1i8,
+    }
+    assert code == exp_code
+}
+
+// ---------------------------------------------------------------------------
+// 1. Official Arch Linux / libalpm `vercmp` test vectors
+// ---------------------------------------------------------------------------
+
+test "vercmp_official_prerelease_chain" {
+    let chain: [str; 9] = [
+        "1.0a",
+        "1.0b",
+        "1.0beta",
+        "1.0p",
+        "1.0pre",
+        "1.0rc",
+        "1.0",
+        "1.0.a",
+        "1.0.1",
+    ]
+    for i in 0u64..9u64 {
+        assert_vercmp_pair(chain[i], chain[i], .Equal)?
+        for j in (i + 1u64)..9u64 {
+            assert_vercmp_pair(chain[i], chain[j], .Less)?
+        }
+    }
+}
+
+test "vercmp_official_prerelease_chain_with_pkgrel" {
+    let chain: [str; 12] = [
+        "1.0a-1",
+        "1.0b-1",
+        "1.0beta-1",
+        "1.0p-1",
+        "1.0pre-1",
+        "1.0rc-1",
+        "1.0-1",
+        "1.0-1.0",
+        "1.0-1.1",
+        "1.0-1.2",
+        "1.0-1.10",
+        "1.0.a-1",
+    ]
+    for i in 0u64..12u64 {
+        assert_vercmp_pair(chain[i], chain[i], .Equal)?
+        for j in (i + 1u64)..12u64 {
+            assert_vercmp_pair(chain[i], chain[j], .Less)?
+        }
+    }
+}
+
+test "vercmp_upstream_alpm_types_vectors" {
+    assert_vercmp_pair("1", "1", .Equal)?
+    assert_vercmp_pair("1", "2", .Less)?
+    assert_vercmp_pair("20220102", "20220202", .Less)?
+    assert_vercmp_pair("1", "1.1", .Less)?
+    assert_vercmp_pair("01", "1", .Equal)?
+    assert_vercmp_pair("001a", "1a", .Equal)?
+    assert_vercmp_pair("a1a", "a1b", .Less)?
+    assert_vercmp_pair("foo", "1.1", .Less)?
+
+    // Delimiter count & equivalence
+    assert_vercmp_pair("1.0", "1..0", .Less)?
+    assert_vercmp_pair("1..0", "1.2", .Greater)?
+    assert_vercmp_pair("1..0", "1..1", .Less)?
+    assert_vercmp_pair("1+0", "1.0", .Equal)?
+    assert_vercmp_pair("1+1", "1+2", .Less)?
+
+    // Alphanumeric sub-segments vs delimited segments
+    assert_vercmp_pair("1.1", "1.1.a", .Less)?
+    assert_vercmp_pair("1.1", "1.11a", .Less)?
+    assert_vercmp_pair("1.1", "1.1_a", .Less)?
+    assert_vercmp_pair("1.1a", "1.1", .Less)?
+    assert_vercmp_pair("1.1a1", "1.1", .Less)?
+    assert_vercmp_pair("1.a", "1.1", .Less)?
+    assert_vercmp_pair("1.a", "1.alpha", .Less)?
+    assert_vercmp_pair("1.a1", "1.1", .Less)?
+    assert_vercmp_pair("1.a11", "1.1", .Less)?
+    assert_vercmp_pair("1.a1a", "1.a1", .Less)?
+    assert_vercmp_pair("1.alpha", "1.b", .Less)?
+    assert_vercmp_pair("a.1", "1.1", .Less)?
+    assert_vercmp_pair("1.alpha0.0", "1.alpha.0", .Less)?
+    assert_vercmp_pair("1.alpha0", "1.alpha", .Greater)?
+    assert_vercmp_pair("1.a001a.1", "1.a1a.1", .Equal)?
+
+    // Trailing delimiters
+    assert_vercmp_pair("1.0", "1.0.", .Less)?
+    assert_vercmp_pair("1.0.", "1.0.0", .Less)?
+    assert_vercmp_pair("1.0..", "1.0.", .Equal)?
+    assert_vercmp_pair("1.0.alpha.0", "1.0.", .Less)?
+}
+
+test "vercmp_epochs_and_pkgrels" {
+    assert_vercmp_pair("0:1.0-1", "1.0-1", .Equal)?
+    assert_vercmp_pair("1.0-1", "1:0.1-1", .Less)?
+    assert_vercmp_pair("1:1.0-1", "2:0.9-1", .Less)?
+    assert_vercmp_pair("2:1.0-1", "1:99.0-99", .Greater)?
+    assert_vercmp_pair("1:1.0.0-1", "1:1.0.0-1", .Equal)?
+
+    // pkgrel ordering including sub-releases
+    assert_vercmp_pair("1.0-0", "1.0-1", .Less)?
+    assert_vercmp_pair("1.0-1", "1.0-1.0", .Less)?
+    assert_vercmp_pair("1.0-1.0", "1.0-1.1", .Less)?
+    assert_vercmp_pair("1.0-1.1", "1.0-1.2", .Less)?
+    assert_vercmp_pair("1.0-1.2", "1.0-1.10", .Less)?
+    assert_vercmp_pair("1.0-1.10", "1.0-2", .Less)?
+    assert_vercmp_pair("1.0-2", "1.0-11", .Less)?
+    assert_vercmp_pair("1.0-01.02", "1.0-1.2", .Equal)?
+
+    // libalpm vercmp ignores pkgrel when only one side omits it
+    assert_vercmp_pair("1.0-1", "1.0", .Equal)?
+    assert_vercmp_pair("1.0-2", "1.0", .Equal)?
+
+    // Strict total order treats None < Some(_) for pkgrel
+    let va: AlpmVersionView = parse_version_view("1.0")?
+    let vb: AlpmVersionView = parse_version_view("1.0-1")?
+    assert cmp_version_views_strict(va, "1.0", vb, "1.0-1") == .Less
+    assert cmp_version_views_strict(vb, "1.0-1", va, "1.0") == .Greater
+}
+
+test "vercmp_leading_zeros_and_arbitrary_length_numbers" {
+    assert_vercmp_pair("00001.00020.0000", "1.20.0", .Equal)?
+    assert_vercmp_pair("00000000000000000000000000000000000000001", "1", .Equal)?
+    assert_vercmp_pair(
+        "99999999999999999999999999999999999999998",
+        "99999999999999999999999999999999999999999",
+        .Less,
+    )?
+    assert_vercmp_pair(
+        "100000000000000000000000000000000000000000",
+        "99999999999999999999999999999999999999999",
+        .Greater,
+    )?
+}
+
+test "version_parsing_validation_and_rejection" {
+    let v1: AlpmVersionView = parse_version_view("1:2.4.0rc1-3.2")?
+    assert v1.epoch() == .Some(1u64)
+    assert v1.pkgver.eq_bytes("1:2.4.0rc1-3.2", "2.4.0rc1")
+    assert v1.is_full()
+    assert v1.pkgrel_major_val == 3u64
+    assert v1.has_pkgrel_minor()
+    assert v1.pkgrel_minor_val == 2u64
+
+    let v2: AlpmVersionView = parse_version_view(".-1")?
+    assert !v2.has_epoch()
+    assert v2.pkgver.eq_bytes(".-1", ".")
+    assert v2.pkgrel_major_val == 1u64
+
+    // Reject invalid versions
+    assert (try parse_version_view("")) is .Err(AlpmError.InvalidVersion { kind: .Empty, .. })
+    assert (try parse_version_view(":")) is .Err(AlpmError.InvalidVersion { kind: .EmptyEpoch, .. })
+    assert (try parse_version_view("1:1:foo-1")) is .Err(AlpmError.InvalidVersion { kind: .ExtraComponent, .. })
+    assert (try parse_version_view("1:foo-1-1")) is .Err(AlpmError.InvalidVersion { kind: .ExtraComponent, .. })
+    assert (try parse_version_view("1.0-")) is .Err(AlpmError.InvalidVersion { kind: .EmptyPkgrel, .. })
+    assert (try parse_version_view("1.0-1.")) is .Err(AlpmError.InvalidVersion { kind: .InvalidPkgrelMinor, .. })
+    assert (try parse_version_view("1.0-.1")) is .Err(AlpmError.InvalidVersion { kind: .InvalidPkgrelChar, .. })
+    assert (try parse_version_view("1.0-1.0.0")) is .Err(AlpmError.InvalidVersion { kind: .InvalidPkgrelMinor, .. })
+    assert (try parse_version_view("1.0-a")) is .Err(AlpmError.InvalidVersion { kind: .InvalidPkgrelChar, .. })
+    assert (try parse_version_view("foo/1")) is .Err(AlpmError.InvalidVersion { kind: .InvalidPkgverChar, .. })
+    assert (try parse_version_view("1<2")) is .Err(AlpmError.InvalidVersion { kind: .InvalidPkgverChar, .. })
+    assert (try parse_version_view("1 2")) is .Err(AlpmError.InvalidVersion { kind: .InvalidPkgverChar, .. })
+    assert (try parse_version_view("1.ß")) is .Err(AlpmError.InvalidVersion { kind: .InvalidPkgverChar, .. })
+    assert (try parse_version_view("999999999999999999999999999:1.0")) is .Err(AlpmError.EpochOverflow { .. })
+    assert (try parse_version_view("1.0-999999999999999999999999999")) is .Err(AlpmError.PkgrelOverflow { .. })
+
+    // FullVersion requires pkgrel
+    assert (try parse_full_version_view("1.0.0")) is .Err(AlpmError.InvalidVersion { kind: .MissingPkgrel, .. })
+    assert (try parse_full_version_view("1:1.0.0")) is .Err(AlpmError.InvalidVersion { kind: .MissingPkgrel, .. })
+    let vf: AlpmVersionView = parse_full_version_view("2:3.14-1.5")?
+    assert vf.is_full()
+}
+
+test "version_owned_and_formatting_roundtrip" {
+    let cases: [str; 6] = [
+        "1.0.0",
+        "1:1.0.0",
+        "1.0.0-1",
+        "2:1.2.3rc1-4.10",
+        "0:foo_bar+1-0",
+        "20260315.r42.gabcdef-1",
+    ]
+    for i in 0u64..6u64 {
+        let s: str = cases[i]
+        let owned: AlpmVersion = AlpmVersion.parse(s)?
+        assert owned.to_str() == s
+        let v: AlpmVersionView = parse_version_view(s)?
+        let buf: [u8; 64] = [0u8; 64]
+        let written: u64 = format_version_into(v, s, mut buf)?
+        assert std.bytes.eq(buf[0u64..written], s)
+    }
+
+    let tiny: [u8; 3] = [0u8; 3]
+    let v: AlpmVersionView = parse_version_view("1:2.3.4-5")?
+    assert (try format_version_into(v, "1:2.3.4-5", mut tiny)) is .Err(AlpmError.BufferTooSmall { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 2. `@budget(max_heap_allocs: 0)` proofs for version & relation hot paths
+// ---------------------------------------------------------------------------
+
+test "budget_zero_alloc_version_parse_and_vercmp" {
+    let s1: str = "1:2.4.0rc1-1.2"
+    let s2: str = "1:2.4.0-1.10"
+    let v1: AlpmVersionView = za_parse_version_view(s1)?
+    let v2: AlpmVersionView = za_parse_full_version_view(s2)?
+    assert za_vercmp_views(v1, s1, v2, s2) == .Less
+    assert za_vercmp_str(s1, s2)? == .Less
+
+    let big_a: str = "1.0000000000000000000000000000000000000000123456"
+    let big_b: str = "1.123457"
+    assert za_vercmp_pkgver_bytes(big_a, big_b) == .Less
+
+    let out: [u8; 32] = [0u8; 32]
+    let n: u64 = za_format_version_into(v1, s1, mut out)?
+    assert std.bytes.eq(out[0u64..n], s1)
+}
+
+test "budget_zero_alloc_relations_and_sonames" {
+    assert za_parse_relation_and_satisfy("glibc>=2.39-1", "glibc", "2.39-2")?
+    assert !za_parse_relation_and_satisfy("glibc>=2.39-3", "glibc", "2.39-2")?
+    assert za_parse_relation_and_satisfy("python=3.12", "python", "3.12-4")?
+    assert za_parse_optdepend("example>=1:17.0.1-5: enables TLS backend")?
+    assert !za_parse_optdepend("dep_only")?
+    assert za_parse_relation_or_soname("glibc>=2.39")? == 1u8
+    assert za_parse_relation_or_soname("libssl.so=3-64")? == 2u8
+    assert za_parse_relation_or_soname("lib:libssl.so.3")? == 3u8
+}
+
+// ---------------------------------------------------------------------------
+// 3. PackageRelation, VersionRequirement, OptionalDependency, Soname, Arch
+// ---------------------------------------------------------------------------
+
+test "version_requirement_satisfied_by_and_intersection" {
+    let r_eq: VersionRequirement = VersionRequirement.parse("=1")?
+    assert r_eq.is_satisfied_by(AlpmVersion.parse("1")?)
+    assert r_eq.is_satisfied_by(AlpmVersion.parse("1-1")?)
+    assert !r_eq.is_satisfied_by(AlpmVersion.parse("1.0")?)
+    assert !r_eq.is_satisfied_by(AlpmVersion.parse("1:1")?)
+
+    let r_ge: VersionRequirement = VersionRequirement.parse(">=1.5-3")?
+    assert !r_ge.is_satisfied_by(AlpmVersion.parse("1.5")?)
+    assert r_ge.is_satisfied_by(AlpmVersion.parse("1.5-3")?)
+    assert r_ge.is_satisfied_by(AlpmVersion.parse("1.6")?)
+    assert r_ge.is_satisfied_by(AlpmVersion.parse("2:1.0")?)
+    assert !r_ge.is_satisfied_by(AlpmVersion.parse("1.0")?)
+
+    // Intersections
+    assert VersionRequirement.parse("<1")?.is_intersection(VersionRequirement.parse("<0.1")?)
+    assert VersionRequirement.parse("<2")?.is_intersection(VersionRequirement.parse(">1")?)
+    assert VersionRequirement.parse("<=1")?.is_intersection(VersionRequirement.parse(">=1")?)
+    assert VersionRequirement.parse("=1")?.is_intersection(VersionRequirement.parse("<=1")?)
+    assert !VersionRequirement.parse("=2")?.is_intersection(VersionRequirement.parse("<3")?)
+    assert !VersionRequirement.parse("<1")?.is_intersection(VersionRequirement.parse("=1")?)
+    assert !VersionRequirement.parse("<=1")?.is_intersection(VersionRequirement.parse(">1")?)
+    assert !VersionRequirement.parse(">1")?.is_intersection(VersionRequirement.parse("<=1")?)
+
+    // Invalid operators
+    assert (try VersionRequirement.parse("<<1.0")) is .Err(AlpmError.InvalidRelation { kind: .InvalidOperator, .. })
+    assert (try VersionRequirement.parse("==1.0")) is .Err(AlpmError.InvalidRelation { kind: .InvalidOperator, .. })
+    assert (try VersionRequirement.parse("<>1.0")) is .Err(AlpmError.InvalidRelation { kind: .InvalidOperator, .. })
+    assert (try VersionRequirement.parse("=>1.0")) is .Err(AlpmError.InvalidRelation { kind: .InvalidOperator, .. })
+    assert (try VersionRequirement.parse("1.0")) is .Err(AlpmError.InvalidRelation { kind: .InvalidOperator, .. })
+}
+
+test "package_relation_all_operators_and_evaluation" {
+    let ops: [str; 5] = ["<", "<=", "=", ">=", ">"]
+    for i in 0u64..5u64 {
+        let s: str = "example${ops[i]}1.0.0-1"
+        let rel: PackageRelation = PackageRelation.parse(s)?
+        assert rel.name == "example"
+        assert rel.to_str() == s
+    }
+    let bare: PackageRelation = PackageRelation.parse("test-123@.foo_+")?
+    assert bare.requirement.is_none()
+    assert bare.satisfied_by("test-123@.foo_+", AlpmVersion.parse("0.1-1")?)
+    assert !bare.satisfied_by("other", AlpmVersion.parse("0.1-1")?)
+
+    assert (try PackageRelation.parse("-badname")) is .Err(AlpmError.InvalidRelation { kind: .InvalidNameStart, .. })
+    assert (try PackageRelation.parse(".badname")) is .Err(AlpmError.InvalidRelation { kind: .InvalidNameStart, .. })
+    assert (try PackageRelation.parse("example<")) is .Err(AlpmError.InvalidRelation { kind: .InvalidVersion, .. })
+}
+
+test "optional_dependency_colon_disambiguation" {
+    let od1: OptionalDependency = OptionalDependency.parse("example>=1:17.0.1-5: my dependency")?
+    assert od1.relation.name == "example"
+    assert od1.relation.to_str() == "example>=1:17.0.1-5"
+    assert od1.description == .Some("my dependency")
+    assert od1.to_str() == "example>=1:17.0.1-5: my dependency"
+
+    let od2: OptionalDependency = OptionalDependency.parse("example>1: 17.0.1-5 ambiguous.")?
+    assert od2.relation.to_str() == "example>1"
+    assert od2.description == .Some("17.0.1-5 ambiguous.")
+
+    let od3: OptionalDependency = OptionalDependency.parse("example-two:     padded description    ")?
+    assert od3.to_str() == "example-two: padded description"
+
+    let od4: OptionalDependency = OptionalDependency.parse("dep_name:   ")?
+    assert od4.description.is_none()
+    assert od4.to_str() == "dep_name"
+
+    let od5: OptionalDependency = OptionalDependency.parse("dep_only")?
+    assert od5.to_str() == "dep_only"
+
+    assert (try OptionalDependency.parse("name:no-space")) is .Err(AlpmError.InvalidRelation { kind: .MissingDescriptionSpace, .. })
+    assert (try OptionalDependency.parse(": no_name")) is .Err(AlpmError.InvalidRelation { kind: .InvalidNameStart, .. })
+    assert (try OptionalDependency.parse("dep: line1\nline2")) is .Err(AlpmError.InvalidRelation { kind: .TrailingInput, .. })
+}
+
+test "soname_v1_v2_and_relation_or_soname" {
+    let s1_basic: SonameV1 = SonameV1.parse("libexample.so")?
+    assert s1_basic.to_str() == "libexample.so"
+    assert s1_basic is .Basic { .. }
+
+    let s1_exp: SonameV1 = SonameV1.parse("libfoo.so=2-64")?
+    assert s1_exp.to_str() == "libfoo.so=2-64"
+    assert s1_exp is .Explicit { arch: .Bit64, .. }
+
+    let s1_unv: SonameV1 = SonameV1.parse("libwlroots-0.18.so=libwlroots-0.18.so-32")?
+    assert s1_unv.to_str() == "libwlroots-0.18.so=libwlroots-0.18.so-32"
+    assert s1_unv is .Unversioned { arch: .Bit32, .. }
+
+    let s2_ver: SonameV2 = SonameV2.parse("lib:libexample.so.1")?
+    assert s2_ver.prefix == "lib"
+    assert s2_ver.name == "libexample.so"
+    assert s2_ver.version == .Some("1")
+    assert s2_ver.to_str() == "lib:libexample.so.1"
+
+    let s2_plain: SonameV2 = SonameV2.parse("lib32:libz.so")?
+    assert s2_plain.version.is_none()
+    assert s2_plain.to_str() == "lib32:libz.so"
+
+    // Composite RelationOrSoname disambiguation including AUR virtual fallbacks
+    assert RelationOrSoname.parse("lib:libfoo.so.2")? is .SonameV2(_)
+    assert RelationOrSoname.parse("libfoo.so=2-64")? is .SonameV1(_)
+    assert RelationOrSoname.parse("libfoo.so")? is .SonameV1(_)
+    assert RelationOrSoname.parse("libalpm.so>=14")? is .Relation(_)
+    assert RelationOrSoname.parse("librtmp.so.0")? is .Relation(_)
+    assert RelationOrSoname.parse("glibc>=2.39-1")? is .Relation(_)
+
+    assert (try SonameV1.parse("noso")) is .Err(AlpmError.InvalidRelation { .. })
+    assert (try SonameV1.parse("libfoo.so=2-128")) is .Err(AlpmError.InvalidRelation { kind: .InvalidElfArch, .. })
+    assert (try SonameV2.parse("lib:libfoo.so.1-64")) is .Err(AlpmError.InvalidRelation { kind: .InvalidVersion, .. })
+}
+
+test "architecture_variants_and_validators" {
+    let known: [str; 16] = [
+        "any", "aarch64", "arm", "armv6h", "armv7h", "i386", "i486", "i686",
+        "loong64", "pentium4", "riscv32", "riscv64", "x86_64", "x86_64_v2",
+        "x86_64_v3", "x86_64_v4",
+    ]
+    for i in 0u64..16u64 {
+        let a: Architecture = Architecture.parse(known[i])?
+        assert a.to_str() == known[i]
+    }
+    assert Architecture.parse("ANY")? == .Any
+    assert Architecture.parse("custom_arch_1")? == .Custom("custom_arch_1")
+    assert (try Architecture.parse("bad arch")) is .Err(AlpmError.InvalidArchitecture { .. })
+    assert (try Architecture.parse("x86-64")) is .Err(AlpmError.InvalidArchitecture { .. })
+    assert (try Architecture.parse("")) is .Err(AlpmError.InvalidArchitecture { .. })
+
+    // Packager, URL, BuildDate, Size, ExtraData
+    let pk: PackagerView = parse_packager_view_span("Arch Builder <builder@example.org>", Span.new(0u64, 34u64))?
+    assert pk.name.eq_bytes("Arch Builder <builder@example.org>", "Arch Builder")
+    assert pk.email.eq_bytes("Arch Builder <builder@example.org>", "builder@example.org")
+    assert (try parse_packager_view_span("<no-name@example.org>", Span.new(0u64, 21u64))) is .Err(AlpmError.InvalidPackager { .. })
+    assert (try parse_packager_view_span("Bad Email <notanemail>", Span.new(0u64, 22u64))) is .Err(AlpmError.InvalidPackager { .. })
+
+    assert parse_builddate_span("-42", Span.new(0u64, 3u64))? == -42i64
+    assert parse_builddate_span("1735689600", Span.new(0u64, 10u64))? == 1735689600i64
+    assert (try parse_builddate_span("abc", Span.new(0u64, 3u64))) is .Err(AlpmError.InvalidBuildDate { .. })
+    assert parse_size_span("181849963", Span.new(0u64, 9u64))? == 181849963u64
+    assert (try parse_size_span("-1", Span.new(0u64, 2u64))) is .Err(AlpmError.InvalidSize { .. })
+
+    let xd: ExtraDataEntry = ExtraDataEntry.parse("pkgtype=split")?
+    assert xd.key == "pkgtype" && xd.value == "split" && xd.to_str() == "pkgtype=split"
+    assert (try ExtraDataEntry.parse("noequals")) is .Err(AlpmError.InvalidExtraData { .. })
+    assert (try ExtraDataEntry.parse("=val")) is .Err(AlpmError.InvalidExtraData { .. })
+    assert (try ExtraDataEntry.parse("key=")) is .Err(AlpmError.InvalidExtraData { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 4. `std.Tape` Property Tests — Total-Order Axioms of `vercmp`
+// ---------------------------------------------------------------------------
+
+priv fn gen_alpm_full_version(mut t: std.Tape) -> str {
+    let epochs: [str; 4] = ["", "1:", "2:", "3:"]
+    let majors: [str; 5] = ["0", "1", "01", "2", "10"]
+    let minors: [str; 5] = [".0", ".00", ".1", ".2", "..0"]
+    let suffixes: [str; 7] = ["", "a", "b", "beta", "rc1", ".a", ".1"]
+    let rels: [str; 6] = ["1", "1.0", "1.1", "1.2", "1.10", "2"]
+    let ep: str = epochs[t.pick(4u64)]
+    let maj: str = majors[t.pick(5u64)]
+    let min_s: str = minors[t.pick(5u64)]
+    let suf: str = suffixes[t.pick(7u64)]
+    let rel: str = rels[t.pick(6u64)]
+    "${ep}${maj}${min_s}${suf}-${rel}"
+}
+
+test "property_vercmp_total_order_axioms" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..40u64 {
+        let sa: str = gen_alpm_full_version(mut t)
+        let sb: str = gen_alpm_full_version(mut t)
+        let sc: str = gen_alpm_full_version(mut t)
+
+        let va: AlpmVersionView = parse_full_version_view(sa)?
+        let vb: AlpmVersionView = parse_full_version_view(sb)?
+        let vc: AlpmVersionView = parse_full_version_view(sc)?
+
+        // Reflexivity
+        assert vercmp_views(va, sa, va, sa) == .Equal
+        assert vercmp_views(vb, sb, vb, sb) == .Equal
+        assert vercmp_views(vc, sc, vc, sc) == .Equal
+
+        // Antisymmetry
+        let ab: Ordering = vercmp_views(va, sa, vb, sb)
+        let ba: Ordering = vercmp_views(vb, sb, va, sa)
+        match ab {
+            .Less => assert ba == .Greater,
+            .Equal => assert ba == .Equal,
+            .Greater => assert ba == .Less,
+        }
+
+        // Consistency with strict comparator on FullVersions
+        assert cmp_version_views_strict(va, sa, vb, sb) == ab
+
+        // Transitivity
+        let bc: Ordering = vercmp_views(vb, sb, vc, sc)
+        let ac: Ordering = vercmp_views(va, sa, vc, sc)
+        if ab == .Less && bc == .Less { assert ac == .Less }
+        if ab == .Less && bc == .Equal { assert ac == .Less }
+        if ab == .Equal && bc == .Less { assert ac == .Less }
+        if ab == .Equal && bc == .Equal { assert ac == .Equal }
+        if ab == .Greater && bc == .Greater { assert ac == .Greater }
+
+        // Formatting round-trip preserves equivalence
+        let buf: [u8; 64] = [0u8; 64]
+        let n: u64 = format_version_into(va, sa, mut buf)?
+        let vr: AlpmVersionView = parse_full_version_view(buf[0u64..n])?
+        assert vercmp_views(va, sa, vr, buf[0u64..n]) == .Equal
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Arbitrary-Byte Zero-Trap Fuzzing (Versions & Relations)
+// ---------------------------------------------------------------------------
+
+test "fuzz_version_and_relations_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alphabet: [u8; 24] = [
+        0x30u8, 0x31u8, 0x39u8, 0x61u8, 0x62u8, 0x7Au8,
+        0x2Eu8, 0x2Du8, 0x3Au8, 0x2Bu8, 0x5Fu8, 0x3Cu8,
+        0x3Du8, 0x3Eu8, 0x20u8, 0x09u8, 0x0Au8, 0x2Fu8,
+        0x40u8, 0x73u8, 0x6Fu8, 0x36u8, 0x34u8, 0xFFu8,
+    ]
+    let cases_run: u64 = 0u64
+    for _ in 0u64..64u64 {
+        let len: u64 = t.pick(28u64)
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        for _ in 0u64..len {
+            b.push_byte(alphabet[t.pick(24u64)])
+        }
+        let s: [u8] = b.view_of()
+        let sp: Span = Span.new(0u64, s.len())
+        if (try parse_version_view(s)) is .Ok(v) {
+            assert vercmp_views(v, s, v, s) == .Equal
+        }
+        let _ = try parse_full_version_view(s)
+        let _ = try vercmp_str(s, "1.0-1")
+        let _ = try parse_relation_view(s)
+        let _ = try parse_optdepend_view_span(s, sp)
+        let _ = try parse_relation_or_soname_view_span(s, sp)
+        let _ = try parse_packager_view_span(s, sp)
+        let _ = try parse_arch_tag_span(s, sp)
+        cases_run += 1u64
+    }
+    assert cases_run == 64u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. Extended `vercmp`, Relation, Soname & Error Edge Cases
+// ---------------------------------------------------------------------------
+
+test "vercmp_git_and_vcs_version_strings" {
+    assert_vercmp_pair("1.2.3.r10.gabcdef1-1", "1.2.3.r11.g0000001-1", .Less)?
+    assert_vercmp_pair("1.2.3.r10.gabcdef1-1", "1.2.3.r10.gabcdef2-1", .Less)?
+    assert_vercmp_pair("20250115.1-1", "20260301.0-1", .Less)?
+    assert_vercmp_pair("0.1.0+git20250101-1", "0.1.0+git20250102-1", .Less)?
+    assert_vercmp_pair("6.12.1.arch1-1", "6.12.1.arch2-1", .Less)?
+    assert_vercmp_pair("6.12.1.arch1-1", "6.12.2.arch1-1", .Less)?
+}
+
+test "vercmp_case_sensitivity_in_alpha_segments" {
+    // ASCII order: 'A' (65) < 'Z' (90) < 'a' (97) < 'z' (122)
+    assert_vercmp_pair("1.0A-1", "1.0a-1", .Less)?
+    assert_vercmp_pair("1.0Z-1", "1.0a-1", .Less)?
+    assert_vercmp_pair("1.0RC1-1", "1.0rc1-1", .Less)?
+    assert_vercmp_pair("1.0RC1-1", "1.0-1", .Less)?
+}
+
+test "vercmp_delimiter_variety_equivalence" {
+    assert_vercmp_pair("1.0_1", "1.0.1", .Equal)?
+    assert_vercmp_pair("1.0+1", "1.0.1", .Equal)?
+    assert_vercmp_pair("1.0~1", "1.0.1", .Equal)?
+    assert_vercmp_pair("1..0", "1+_0", .Equal)?
+    assert_vercmp_pair("1...0", "1..9", .Greater)?
+}
+
+test "vercmp_owned_methods_and_eq_alpm" {
+    let a: AlpmVersion = AlpmVersion.parse("01.00-1")?
+    let b: AlpmVersion = AlpmVersion.parse("0:1.0-1")?
+    assert a.eq_alpm(b)
+    assert a.is_full()
+    assert b.epoch_or_zero() == 0u64
+
+    let c: AlpmVersion = AlpmVersion.parse("1.0")?
+    assert !c.is_full()
+    assert a.eq_alpm(c)
+    assert c.cmp_strict(a) == .Less
+}
+
+test "version_requirement_all_five_operators_matrix" {
+    let v1: AlpmVersion = AlpmVersion.parse("1.0-1")?
+    let v2: AlpmVersion = AlpmVersion.parse("2.0-1")?
+    let v3: AlpmVersion = AlpmVersion.parse("3.0-1")?
+
+    let r_lt: VersionRequirement = VersionRequirement.parse("<2.0-1")?
+    assert r_lt.is_satisfied_by(v1) && !r_lt.is_satisfied_by(v2) && !r_lt.is_satisfied_by(v3)
+
+    let r_le: VersionRequirement = VersionRequirement.parse("<=2.0-1")?
+    assert r_le.is_satisfied_by(v1) && r_le.is_satisfied_by(v2) && !r_le.is_satisfied_by(v3)
+
+    let r_eq: VersionRequirement = VersionRequirement.parse("=2.0-1")?
+    assert !r_eq.is_satisfied_by(v1) && r_eq.is_satisfied_by(v2) && !r_eq.is_satisfied_by(v3)
+
+    let r_ge: VersionRequirement = VersionRequirement.parse(">=2.0-1")?
+    assert !r_ge.is_satisfied_by(v1) && r_ge.is_satisfied_by(v2) && r_ge.is_satisfied_by(v3)
+
+    let r_gt: VersionRequirement = VersionRequirement.parse(">2.0-1")?
+    assert !r_gt.is_satisfied_by(v1) && !r_gt.is_satisfied_by(v2) && r_gt.is_satisfied_by(v3)
+}
+
+test "version_requirement_intersection_comprehensive" {
+    assert VersionRequirement.parse("=1")?.is_intersection(VersionRequirement.parse(">=1")?)
+    assert VersionRequirement.parse("=1")?.is_intersection(VersionRequirement.parse("=1")?)
+    assert !VersionRequirement.parse("=1")?.is_intersection(VersionRequirement.parse(">1")?)
+    assert !VersionRequirement.parse("=1")?.is_intersection(VersionRequirement.parse("<1")?)
+    assert VersionRequirement.parse(">=1")?.is_intersection(VersionRequirement.parse("<2")?)
+    assert VersionRequirement.parse(">1")?.is_intersection(VersionRequirement.parse("<2")?)
+    assert !VersionRequirement.parse(">2")?.is_intersection(VersionRequirement.parse("<2")?)
+    assert !VersionRequirement.parse(">=2")?.is_intersection(VersionRequirement.parse("<2")?)
+    assert VersionRequirement.parse(">=2")?.is_intersection(VersionRequirement.parse("<=2")?)
+}
+
+test "soname_v1_multiple_so_and_dotted_names" {
+    let s1: SonameV1 = SonameV1.parse("libexample.1.so")?
+    assert s1.to_str() == "libexample.1.so"
+    let s2: SonameV1 = SonameV1.parse("libexample.so=1.2.3-32")?
+    assert s2 is .Explicit { arch: .Bit32, .. }
+    assert s2.to_str() == "libexample.so=1.2.3-32"
+    let s3: SonameV1 = SonameV1.parse("libfoo.so=libbar.so-64")?
+    assert s3 is .Unversioned { arch: .Bit64, .. }
+    assert s3.to_str() == "libfoo.so=libbar.so-64"
+}
+
+test "soname_v2_versioned_and_invalid_cases" {
+    let ok1: SonameV2 = SonameV2.parse("lib:libcrypto.so.3")?
+    assert ok1.version == .Some("3")
+    let ok2: SonameV2 = SonameV2.parse("lib64:libstdc++.so.6.0.33")?
+    assert ok2.prefix == "lib64"
+    assert ok2.name == "libstdc++.so"
+    assert ok2.version == .Some("6.0.33")
+    assert ok2.to_str() == "lib64:libstdc++.so.6.0.33"
+
+    assert (try SonameV2.parse(":libfoo.so")) is .Err(AlpmError.InvalidRelation { kind: .InvalidSonameV2Prefix, .. })
+    assert (try SonameV2.parse("lib:")) is .Err(AlpmError.InvalidRelation { kind: .InvalidSonameV2Prefix, .. })
+    assert (try SonameV2.parse("lib:notasharedlib")) is .Err(AlpmError.InvalidRelation { kind: .InvalidSonameSuffix, .. })
+    assert (try SonameV2.parse("lib:libfoo.so.")) is .Err(AlpmError.InvalidRelation { kind: .InvalidVersion, .. })
+}
+
+test "name_validation_special_chars_and_rejections" {
+    validate_name("_underscore-pkg")?
+    validate_name("@scoped+pkg.1")?
+    validate_name("+plus-start")?
+    validate_name("a")?
+    assert (try validate_name("")) is .Err(AlpmError.InvalidName { .. })
+    assert (try validate_name("-dash-start")) is .Err(AlpmError.InvalidName { .. })
+    assert (try validate_name(".dot-start")) is .Err(AlpmError.InvalidName { .. })
+    assert (try validate_name("has space")) is .Err(AlpmError.InvalidName { .. })
+    assert (try validate_name("has/slash")) is .Err(AlpmError.InvalidName { .. })
+}
+
+test "url_and_path_validators" {
+    validate_url_span("https://archlinux.example.org/packages/foo", Span.new(0u64, 42u64))?
+    validate_url_span("git+https://example.org/repo.git", Span.new(0u64, 32u64))?
+    assert (try validate_url_span("no-scheme", Span.new(0u64, 9u64))) is .Err(AlpmError.InvalidUrl { .. })
+    assert (try validate_url_span("https://bad url", Span.new(0u64, 15u64))) is .Err(AlpmError.InvalidUrl { .. })
+    assert (try validate_url_span("123://bad-scheme", Span.new(0u64, 16u64))) is .Err(AlpmError.InvalidUrl { .. })
+
+    validate_relative_file_path_span("etc/pacman.conf", Span.new(0u64, 15u64))?
+    assert (try validate_relative_file_path_span("", Span.new(0u64, 0u64))) is .Err(AlpmError.InvalidPath { .. })
+    assert (try validate_relative_file_path_span("/etc/pacman.conf", Span.new(0u64, 16u64))) is .Err(AlpmError.InvalidPath { .. })
+    assert (try validate_relative_file_path_span("etc/", Span.new(0u64, 4u64))) is .Err(AlpmError.InvalidPath { .. })
+
+    validate_absolute_path_span("/build", Span.new(0u64, 6u64))?
+    assert (try validate_absolute_path_span("build", Span.new(0u64, 5u64))) is .Err(AlpmError.InvalidPath { .. })
+}
+
+test "span_and_case_insensitive_helpers" {
+    let s: str = "HelloWorld"
+    let sp: Span = Span.new(0u64, 5u64)
+    assert sp.len() == 5u64
+    assert !sp.is_empty()
+    assert sp.eq_bytes(s, "Hello")
+    assert sp.eq_ignore_ascii_case(s, "hElLo")
+    assert !sp.eq_ignore_ascii_case(s, "World")
+    assert Span.empty(2u64).is_empty()
+}
+
+test "property_vercmp_strict_total_order_with_optional_pkgrel" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pool: [str; 12] = [
+        "1.0a",
+        "1.0a-1",
+        "1.0rc1",
+        "1.0rc1-1",
+        "1.0",
+        "1.0-1",
+        "1.0-1.0",
+        "1.0-1.2",
+        "1.0-1.10",
+        "1.0.a",
+        "1:0.9",
+        "1:0.9-1",
+    ]
+    for _ in 0u64..40u64 {
+        let sa: str = pool[t.pick(12u64)]
+        let sb: str = pool[t.pick(12u64)]
+        let sc: str = pool[t.pick(12u64)]
+        let va: AlpmVersionView = parse_version_view(sa)?
+        let vb: AlpmVersionView = parse_version_view(sb)?
+        let vc: AlpmVersionView = parse_version_view(sc)?
+
+        assert cmp_version_views_strict(va, sa, va, sa) == .Equal
+        let ab: Ordering = cmp_version_views_strict(va, sa, vb, sb)
+        let ba: Ordering = cmp_version_views_strict(vb, sb, va, sa)
+        match ab {
+            .Less => assert ba == .Greater,
+            .Equal => assert ba == .Equal,
+            .Greater => assert ba == .Less,
+        }
+        let bc: Ordering = cmp_version_views_strict(vb, sb, vc, sc)
+        let ac: Ordering = cmp_version_views_strict(va, sa, vc, sc)
+        if ab == .Less && bc == .Less { assert ac == .Less }
+        if ab == .Greater && bc == .Greater { assert ac == .Greater }
+    }
+}

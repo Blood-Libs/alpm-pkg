@@ -1,0 +1,662 @@
+/// Owned DOM parsers and canonical writers for Arch Linux `.PKGINFO` (v1 & v2)
+/// and `.BUILDINFO` (v1 & v2) metadata files.
+///
+/// Mirrors `alpm-pkginfo 0.7.0` (`PackageInfoV1`, `PackageInfoV2`) and
+/// `alpm-buildinfo 0.6.0` (`BuildInfoV1`, `BuildInfoV2`).
+namespace alpm_pkg
+
+/// Normalize a `PackageDescription` identically to `alpm-types::PackageDescription`:
+/// trim leading/trailing ASCII whitespace, replace `\t`/`\n`/`\r` with `' '`,
+/// and collapse consecutive spaces into a single `' '`.
+pub fn normalize_pkgdesc(raw: [u8]) -> str fails { AlpmError } {
+    let trimmed: Span = trim_ascii_span(raw, 0u64, raw.len())
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_space: bool = false
+    let i: u64 = trimmed.start
+    while i < trimmed.end {
+        let b: u8 = raw[i]
+        let is_sp: bool = b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+        if is_sp {
+            if !prev_space {
+                buf.push_byte(0x20u8)
+                prev_space = true
+            }
+        } else {
+            buf.push_byte(b)
+            prev_space = false
+        }
+        i += 1u64
+    }
+    buf.to_str() catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: 0u64 },
+    }
+}
+
+/// Owned `.PKGINFO` v1/v2 metadata record.
+@derive(Eq, Show)
+pub struct PkgInfo {
+    pub schema: PkgInfoSchema
+    pub pkgname: str
+    pub pkgbase: str
+    pub pkgver: AlpmVersion
+    pub pkgdesc: str
+    pub url: str
+    pub builddate: i64
+    pub packager_name: str
+    pub packager_email: str
+    pub size: u64
+    pub arch: Architecture
+    pub licenses: Vec<str>
+    pub replaces: Vec<PackageRelation>
+    pub groups: Vec<str>
+    pub conflicts: Vec<PackageRelation>
+    pub provides: Vec<RelationOrSoname>
+    pub backups: Vec<str>
+    pub depends: Vec<RelationOrSoname>
+    pub optdepends: Vec<OptionalDependency>
+    pub makedepends: Vec<PackageRelation>
+    pub checkdepends: Vec<PackageRelation>
+    pub xdata: Vec<ExtraDataEntry>
+}
+
+/// Return `true` when `p` uses the `.PKGINFO` v2 schema (has `xdata = pkgtype=...`).
+@inline(always)
+pub fn PkgInfo.is_v2(p: PkgInfo) -> bool {
+    p.schema == .V2
+}
+
+/// Return formatted packager string `"Name <email>"`.
+pub fn PkgInfo.packager(p: PkgInfo) -> str {
+    "${p.packager_name} <${p.packager_email}>"
+}
+
+/// Return the [[PackageType]] for `.PKGINFO` v2 records, or `.None` for v1.
+pub fn PkgInfo.pkg_type(p: PkgInfo) -> Option<PackageType> {
+    let i: u64 = 0u64
+    while i < p.xdata.len() {
+        if p.xdata[i].key == "pkgtype" {
+            let v: str = p.xdata[i].value
+            if v == "pkg" { return .Some(.Package) }
+            if v == "split" { return .Some(.Split) }
+            if v == "debug" { return .Some(.Debug) }
+            if v == "src" { return .Some(.Source) }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extract a UTF-8 `str` from `data[span.start..span.end)`.
+priv fn span_to_str(data: [u8], span: Span) -> str fails { AlpmError } {
+    std.text.from_utf8_slice(span.slice(data)) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: span.start },
+    }
+}
+
+/// Parse an owned [[PkgInfo]] (auto-detecting v1 vs v2) from UTF-8 bytes.
+pub fn PkgInfo.parse_bytes(data: [u8]) -> PkgInfo fails { AlpmError } {
+    if !std.bytes.is_valid_utf8(data) {
+        fail .InvalidUtf8 { offset: 0u64 }
+    }
+
+    let pkgname: Option<str> = .None
+    let pkgbase: Option<str> = .None
+    let pkgver: Option<AlpmVersion> = .None
+    let pkgdesc: Option<str> = .None
+    let url: Option<str> = .None
+    let builddate: Option<i64> = .None
+    let packager_name: Option<str> = .None
+    let packager_email: Option<str> = .None
+    let size: Option<u64> = .None
+    let arch: Option<Architecture> = .None
+
+    let licenses: Vec<str> = []
+    let replaces: Vec<PackageRelation> = []
+    let groups: Vec<str> = []
+    let conflicts: Vec<PackageRelation> = []
+    let provides: Vec<RelationOrSoname> = []
+    let backups: Vec<str> = []
+    let depends: Vec<RelationOrSoname> = []
+    let optdepends: Vec<OptionalDependency> = []
+    let makedepends: Vec<PackageRelation> = []
+    let checkdepends: Vec<PackageRelation> = []
+    let xdata: Vec<ExtraDataEntry> = []
+
+    let it: PkgInfoLineIter = PkgInfoLineIter.new(data)
+    while true {
+        let maybe_line: Option<KvLineSpan> = it.next(data)?
+        let .Some(kv) = maybe_line else { break }
+        let k: [u8] = kv.key.slice(data)
+
+        if std.bytes.eq(k, "pkgname") {
+            if pkgname.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            validate_name_span(data, kv.value)?
+            pkgname = .Some(span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "pkgbase") {
+            if pkgbase.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            validate_name_span(data, kv.value)?
+            pkgbase = .Some(span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "pkgver") {
+            if pkgver.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            let vv: AlpmVersionView = parse_full_version_view_span(data, kv.value)?
+            pkgver = .Some(AlpmVersion.from_view(vv, data)?)
+        } else if std.bytes.eq(k, "pkgdesc") {
+            if pkgdesc.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            pkgdesc = .Some(normalize_pkgdesc(kv.value.slice(data))?)
+        } else if std.bytes.eq(k, "url") {
+            if url.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            validate_url_span(data, kv.value)?
+            url = .Some(span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "builddate") {
+            if builddate.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            builddate = .Some(parse_builddate_span(data, kv.value)?)
+        } else if std.bytes.eq(k, "packager") {
+            if packager_name.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            let pv: PackagerView = parse_packager_view_span(data, kv.value)?
+            packager_name = .Some(span_to_str(data, pv.name)?)
+            packager_email = .Some(span_to_str(data, pv.email)?)
+        } else if std.bytes.eq(k, "size") {
+            if size.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            size = .Some(parse_size_span(data, kv.value)?)
+        } else if std.bytes.eq(k, "arch") {
+            if arch.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            let as_str: str = span_to_str(data, kv.value)?
+            arch = .Some(Architecture.parse(as_str)?)
+        } else if std.bytes.eq(k, "license") {
+            licenses.push(move span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "replaces") {
+            let s: str = span_to_str(data, kv.value)?
+            replaces.push(move PackageRelation.parse(s)?)
+        } else if std.bytes.eq(k, "group") {
+            groups.push(move span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "conflict") {
+            let s: str = span_to_str(data, kv.value)?
+            conflicts.push(move PackageRelation.parse(s)?)
+        } else if std.bytes.eq(k, "provides") {
+            let s: str = span_to_str(data, kv.value)?
+            provides.push(move RelationOrSoname.parse(s)?)
+        } else if std.bytes.eq(k, "backup") {
+            validate_relative_file_path_span(data, kv.value)?
+            backups.push(move span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "depend") {
+            let s: str = span_to_str(data, kv.value)?
+            depends.push(move RelationOrSoname.parse(s)?)
+        } else if std.bytes.eq(k, "optdepend") {
+            let s: str = span_to_str(data, kv.value)?
+            optdepends.push(move OptionalDependency.parse(s)?)
+        } else if std.bytes.eq(k, "makedepend") {
+            let s: str = span_to_str(data, kv.value)?
+            makedepends.push(move PackageRelation.parse(s)?)
+        } else if std.bytes.eq(k, "checkdepend") {
+            let s: str = span_to_str(data, kv.value)?
+            checkdepends.push(move PackageRelation.parse(s)?)
+        } else if std.bytes.eq(k, "xdata") {
+            let ev: ExtraDataEntryView = parse_xdata_entry_view_span(data, kv.value)?
+            let ek: str = span_to_str(data, ev.key)?
+            let eval: str = span_to_str(data, ev.value)?
+            if xdata.is_empty() {
+                if ek != "pkgtype" {
+                    fail .Syntax { kind: .FirstXdataNotPkgType, offset: kv.value.start }
+                }
+                let _ = parse_package_type_bytes(eval, ev.value.start)?
+            } else if ek == "pkgtype" {
+                let _ = parse_package_type_bytes(eval, ev.value.start)?
+            }
+            xdata.push(move ExtraDataEntry { key: ek, value: eval })
+        } else {
+            fail .UnknownField { offset: kv.key.start }
+        }
+    }
+
+    let .Some(pn) = pkgname else { fail .MissingField { offset: 0u64 } }
+    let .Some(pb) = pkgbase else { fail .MissingField { offset: 0u64 } }
+    let .Some(pv) = pkgver else { fail .MissingField { offset: 0u64 } }
+    let .Some(pd) = pkgdesc else { fail .MissingField { offset: 0u64 } }
+    let .Some(u) = url else { fail .MissingField { offset: 0u64 } }
+    let .Some(bd) = builddate else { fail .MissingField { offset: 0u64 } }
+    let .Some(pk_n) = packager_name else { fail .MissingField { offset: 0u64 } }
+    let .Some(pk_e) = packager_email else { fail .MissingField { offset: 0u64 } }
+    let .Some(sz) = size else { fail .MissingField { offset: 0u64 } }
+    let .Some(ar) = arch else { fail .MissingField { offset: 0u64 } }
+
+    let schema: PkgInfoSchema = if xdata.is_empty() { .V1 } else { .V2 }
+    PkgInfo {
+        schema: schema,
+        pkgname: pn,
+        pkgbase: pb,
+        pkgver: pv,
+        pkgdesc: pd,
+        url: u,
+        builddate: bd,
+        packager_name: pk_n,
+        packager_email: pk_e,
+        size: sz,
+        arch: ar,
+        licenses: licenses,
+        replaces: replaces,
+        groups: groups,
+        conflicts: conflicts,
+        provides: provides,
+        backups: backups,
+        depends: depends,
+        optdepends: optdepends,
+        makedepends: makedepends,
+        checkdepends: checkdepends,
+        xdata: xdata,
+    }
+}
+
+/// Parse an owned [[PkgInfo]] from a `str`.
+pub fn PkgInfo.parse_str(s: str) -> PkgInfo fails { AlpmError } {
+    PkgInfo.parse_bytes(s)?
+}
+
+/// Fold an owned [[PkgInfo]] into `init` via FNV-1a 64-bit, matching
+/// [[fold_pkginfo_stream]] bit-for-bit (used for differential verification).
+@overflow(wrap)
+pub fn PkgInfo.fold_fnv1a(p: PkgInfo, init: u64) -> u64 {
+    let is_v2: u64 = if p.schema == .V2 { 1u64 } else { 0u64 }
+    let hp: u64 = FNV_OFFSET
+    hp = fnv_mix(hp, is_v2)
+    hp = fnv_fold_str(hp, p.pkgname)
+    hp = fnv_fold_str(hp, p.pkgbase)
+
+    let has_epoch: u64 = if p.pkgver.epoch.is_some() { 1u64 } else { 0u64 }
+    hp = fnv_mix(hp, has_epoch)
+    hp = fnv_mix(hp, p.pkgver.epoch_or_zero())
+    hp = fnv_fold_str(hp, p.pkgver.pkgver)
+    hp = fnv_mix(hp, p.pkgver.pkgrel_major ?? 0u64)
+    let has_min: u64 = if p.pkgver.pkgrel_minor.is_some() { 1u64 } else { 0u64 }
+    hp = fnv_mix(hp, has_min)
+    hp = fnv_mix(hp, p.pkgver.pkgrel_minor ?? 0u64)
+
+    hp = fnv_fold_str(hp, p.pkgdesc)
+    hp = fnv_fold_str(hp, p.url)
+    hp = fnv_mix(hp, p.builddate.to_u64())
+    hp = fnv_fold_str(hp, p.packager_name)
+    hp = fnv_fold_str(hp, p.packager_email)
+    hp = fnv_mix(hp, p.size)
+    let arch_s: str = p.arch.to_str()
+    hp = fnv_fold_str(hp, arch_s)
+
+    let h_lic: u64 = FNV_OFFSET
+    for i in 0..p.licenses.len() { h_lic = fnv_fold_str(h_lic, p.licenses[i]) }
+    hp = fnv_mix(hp, p.licenses.len())
+    hp = fnv_mix(hp, h_lic)
+
+    let h_rep: u64 = FNV_OFFSET
+    for i in 0..p.replaces.len() { h_rep = fnv_fold_str(h_rep, p.replaces[i].to_str()) }
+    hp = fnv_mix(hp, p.replaces.len())
+    hp = fnv_mix(hp, h_rep)
+
+    let h_grp: u64 = FNV_OFFSET
+    for i in 0..p.groups.len() { h_grp = fnv_fold_str(h_grp, p.groups[i]) }
+    hp = fnv_mix(hp, p.groups.len())
+    hp = fnv_mix(hp, h_grp)
+
+    let h_cnf: u64 = FNV_OFFSET
+    for i in 0..p.conflicts.len() { h_cnf = fnv_fold_str(h_cnf, p.conflicts[i].to_str()) }
+    hp = fnv_mix(hp, p.conflicts.len())
+    hp = fnv_mix(hp, h_cnf)
+
+    let h_prv: u64 = FNV_OFFSET
+    for i in 0..p.provides.len() { h_prv = fnv_fold_str(h_prv, p.provides[i].to_str()) }
+    hp = fnv_mix(hp, p.provides.len())
+    hp = fnv_mix(hp, h_prv)
+
+    let h_bkp: u64 = FNV_OFFSET
+    for i in 0..p.backups.len() { h_bkp = fnv_fold_str(h_bkp, p.backups[i]) }
+    hp = fnv_mix(hp, p.backups.len())
+    hp = fnv_mix(hp, h_bkp)
+
+    let h_dep: u64 = FNV_OFFSET
+    for i in 0..p.depends.len() { h_dep = fnv_fold_str(h_dep, p.depends[i].to_str()) }
+    hp = fnv_mix(hp, p.depends.len())
+    hp = fnv_mix(hp, h_dep)
+
+    let h_opt: u64 = FNV_OFFSET
+    for i in 0..p.optdepends.len() { h_opt = fnv_fold_str(h_opt, p.optdepends[i].to_str()) }
+    hp = fnv_mix(hp, p.optdepends.len())
+    hp = fnv_mix(hp, h_opt)
+
+    let h_mk: u64 = FNV_OFFSET
+    for i in 0..p.makedepends.len() { h_mk = fnv_fold_str(h_mk, p.makedepends[i].to_str()) }
+    hp = fnv_mix(hp, p.makedepends.len())
+    hp = fnv_mix(hp, h_mk)
+
+    let h_ck: u64 = FNV_OFFSET
+    for i in 0..p.checkdepends.len() { h_ck = fnv_fold_str(h_ck, p.checkdepends[i].to_str()) }
+    hp = fnv_mix(hp, p.checkdepends.len())
+    hp = fnv_mix(hp, h_ck)
+
+    let h_xd: u64 = FNV_OFFSET
+    for i in 0..p.xdata.len() {
+        h_xd = fnv_fold_str(fnv_fold_str(h_xd, p.xdata[i].key), p.xdata[i].value)
+    }
+    hp = fnv_mix(hp, p.xdata.len())
+    hp = fnv_mix(hp, h_xd)
+
+    let total_fields: u64 = 9u64 + p.licenses.len() + p.replaces.len() + p.groups.len()
+        + p.conflicts.len() + p.provides.len() + p.backups.len() + p.depends.len()
+        + p.optdepends.len() + p.makedepends.len() + p.checkdepends.len() + p.xdata.len()
+    let h: u64 = fnv_mix(init, total_fields)
+    fnv_mix(h, hp)
+}
+
+/// Canonical `.PKGINFO` v1/v2 writer matching `makepkg` / `alpm-pkginfo` field order.
+@derive(Copy, Eq, Show)
+pub struct PkgInfoWriter {
+    pub trailing_newline: bool
+}
+
+/// Construct a default [[PkgInfoWriter]] (with trailing newline).
+@inline(always)
+pub fn PkgInfoWriter.default() -> PkgInfoWriter {
+    PkgInfoWriter { trailing_newline: true }
+}
+
+priv fn push_kv_line(mut buf: std.bytes.Bytes, key: str, val: str) {
+    buf.push_str(key)
+    buf.push_str(" = ")
+    buf.push_str(val)
+    buf.push_byte(0x0Au8)
+}
+
+/// Serialize `p` into `buf` in canonical `alpm-pkginfo` field order.
+pub fn PkgInfoWriter.push_into(w: PkgInfoWriter, p: PkgInfo, mut buf: std.bytes.Bytes) {
+    push_kv_line(mut buf, "pkgname", p.pkgname)
+    push_kv_line(mut buf, "pkgbase", p.pkgbase)
+    if p.schema == .V2 {
+        if p.pkg_type() is .Some(pt) {
+            buf.push_str("xdata = pkgtype=")
+            buf.push_str(pt.as_str())
+            buf.push_byte(0x0Au8)
+        }
+    }
+    buf.push_str("pkgver = ")
+    p.pkgver.push_into(mut buf)
+    buf.push_byte(0x0Au8)
+    push_kv_line(mut buf, "pkgdesc", p.pkgdesc)
+    push_kv_line(mut buf, "url", p.url)
+    buf.push_str("builddate = ")
+    buf.push_i64(p.builddate)
+    buf.push_byte(0x0Au8)
+    buf.push_str("packager = ")
+    buf.push_str(p.packager_name)
+    buf.push_str(" <")
+    buf.push_str(p.packager_email)
+    buf.push_str(">\n")
+    buf.push_str("size = ")
+    buf.push_u64(p.size)
+    buf.push_byte(0x0Au8)
+    push_kv_line(mut buf, "arch", p.arch.to_str())
+
+    for i in 0..p.licenses.len() { push_kv_line(mut buf, "license", p.licenses[i]) }
+    for i in 0..p.replaces.len() { push_kv_line(mut buf, "replaces", p.replaces[i].to_str()) }
+    for i in 0..p.groups.len() { push_kv_line(mut buf, "group", p.groups[i]) }
+    for i in 0..p.conflicts.len() { push_kv_line(mut buf, "conflict", p.conflicts[i].to_str()) }
+    for i in 0..p.provides.len() { push_kv_line(mut buf, "provides", p.provides[i].to_str()) }
+    for i in 0..p.backups.len() { push_kv_line(mut buf, "backup", p.backups[i]) }
+    for i in 0..p.depends.len() { push_kv_line(mut buf, "depend", p.depends[i].to_str()) }
+    for i in 0..p.optdepends.len() { push_kv_line(mut buf, "optdepend", p.optdepends[i].to_str()) }
+    for i in 0..p.makedepends.len() { push_kv_line(mut buf, "makedepend", p.makedepends[i].to_str()) }
+    for i in 0..p.checkdepends.len() { push_kv_line(mut buf, "checkdepend", p.checkdepends[i].to_str()) }
+
+    if p.schema == .V2 {
+        for i in 0..p.xdata.len() {
+            if p.xdata[i].key != "pkgtype" {
+                buf.push_str("xdata = ")
+                buf.push_str(p.xdata[i].key)
+                buf.push_byte(0x3Du8)
+                buf.push_str(p.xdata[i].value)
+                buf.push_byte(0x0Au8)
+            }
+        }
+    }
+
+    if !w.trailing_newline && buf.len() > 0u64 {
+        let trimmed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(buf.len() - 1u64)
+        let bs: [u8] = buf.view_of()
+        trimmed.push_bytes(bs[0u64..bs.len() - 1u64])
+        buf.clear()
+        buf.push_bytes(trimmed.view_of())
+    }
+}
+
+/// Serialize `p` into a canonical `.PKGINFO` string.
+pub fn PkgInfoWriter.to_pkginfo(w: PkgInfoWriter, p: PkgInfo) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    w.push_into(p, mut buf)
+    buf.into_str_lossy()
+}
+
+// =============================================================================
+// `.BUILDINFO` v1 & v2 DOM + Writer
+// =============================================================================
+
+/// `.BUILDINFO` schema version (`V1` or `V2`).
+@derive(Copy, Eq, Show)
+pub enum BuildInfoFormat {
+    V1
+    V2
+}
+
+/// Owned `.BUILDINFO` v1/v2 metadata record (`alpm-buildinfo 0.6.0`).
+@derive(Eq, Show)
+pub struct BuildInfo {
+    pub format: BuildInfoFormat
+    pub pkgname: str
+    pub pkgbase: str
+    pub pkgver: AlpmVersion
+    pub pkgarch: Architecture
+    pub pkgbuild_sha256sum: str
+    pub packager_name: str
+    pub packager_email: str
+    pub builddate: i64
+    pub builddir: str
+    pub startdir: Option<str>
+    pub buildtool: Option<str>
+    pub buildtoolver: Option<str>
+    pub buildenv: Vec<str>
+    pub options: Vec<str>
+    pub installed: Vec<str>
+}
+
+/// Parse an owned [[BuildInfo]] (v1 or v2) from UTF-8 bytes.
+pub fn BuildInfo.parse_bytes(data: [u8]) -> BuildInfo fails { AlpmError } {
+    if !std.bytes.is_valid_utf8(data) {
+        fail .InvalidUtf8 { offset: 0u64 }
+    }
+
+    let fmt: Option<BuildInfoFormat> = .None
+    let pkgname: Option<str> = .None
+    let pkgbase: Option<str> = .None
+    let pkgver: Option<AlpmVersion> = .None
+    let pkgarch: Option<Architecture> = .None
+    let sha256: Option<str> = .None
+    let packager_name: Option<str> = .None
+    let packager_email: Option<str> = .None
+    let builddate: Option<i64> = .None
+    let builddir: Option<str> = .None
+    let startdir: Option<str> = .None
+    let buildtool: Option<str> = .None
+    let buildtoolver: Option<str> = .None
+    let buildenv: Vec<str> = []
+    let options: Vec<str> = []
+    let installed: Vec<str> = []
+
+    let it: PkgInfoLineIter = PkgInfoLineIter.new(data)
+    while true {
+        let maybe_line: Option<KvLineSpan> = it.next(data)?
+        let .Some(kv) = maybe_line else { break }
+        let k: [u8] = kv.key.slice(data)
+
+        if std.bytes.eq(k, "format") {
+            if fmt.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            let vs: [u8] = kv.value.slice(data)
+            if std.bytes.eq(vs, "1") {
+                fmt = .Some(.V1)
+            } else if std.bytes.eq(vs, "2") {
+                fmt = .Some(.V2)
+            } else {
+                fail .Syntax { kind: .InvalidBuildInfoFormat, offset: kv.value.start }
+            }
+        } else if std.bytes.eq(k, "pkgname") {
+            if pkgname.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            validate_name_span(data, kv.value)?
+            pkgname = .Some(span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "pkgbase") {
+            if pkgbase.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            validate_name_span(data, kv.value)?
+            pkgbase = .Some(span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "pkgver") {
+            if pkgver.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            let vv: AlpmVersionView = parse_full_version_view_span(data, kv.value)?
+            pkgver = .Some(AlpmVersion.from_view(vv, data)?)
+        } else if std.bytes.eq(k, "pkgarch") {
+            if pkgarch.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            pkgarch = .Some(Architecture.parse(span_to_str(data, kv.value)?)?)
+        } else if std.bytes.eq(k, "pkgbuild_sha256sum") {
+            if sha256.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            validate_sha256_hex_span(data, kv.value)?
+            sha256 = .Some(span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "packager") {
+            if packager_name.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            let pv: PackagerView = parse_packager_view_span(data, kv.value)?
+            packager_name = .Some(span_to_str(data, pv.name)?)
+            packager_email = .Some(span_to_str(data, pv.email)?)
+        } else if std.bytes.eq(k, "builddate") {
+            if builddate.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            builddate = .Some(parse_builddate_span(data, kv.value)?)
+        } else if std.bytes.eq(k, "builddir") {
+            if builddir.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            validate_absolute_path_span(data, kv.value)?
+            builddir = .Some(span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "startdir") {
+            if startdir.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            validate_absolute_path_span(data, kv.value)?
+            startdir = .Some(span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "buildtool") {
+            if buildtool.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            validate_name_span(data, kv.value)?
+            buildtool = .Some(span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "buildtoolver") {
+            if buildtoolver.is_some() { fail .DuplicateField { offset: kv.key.start } }
+            if kv.value.is_empty() { fail .Syntax { kind: .InvalidFieldValue, offset: kv.value.start } }
+            buildtoolver = .Some(span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "buildenv") {
+            if kv.value.is_empty() { fail .Syntax { kind: .InvalidFieldValue, offset: kv.value.start } }
+            buildenv.push(move span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "options") {
+            if kv.value.is_empty() { fail .Syntax { kind: .InvalidFieldValue, offset: kv.value.start } }
+            options.push(move span_to_str(data, kv.value)?)
+        } else if std.bytes.eq(k, "installed") {
+            if kv.value.is_empty() { fail .Syntax { kind: .InvalidFieldValue, offset: kv.value.start } }
+            installed.push(move span_to_str(data, kv.value)?)
+        } else {
+            fail .UnknownField { offset: kv.key.start }
+        }
+    }
+
+    let .Some(f) = fmt else { fail .MissingField { offset: 0u64 } }
+    let .Some(pn) = pkgname else { fail .MissingField { offset: 0u64 } }
+    let .Some(pb) = pkgbase else { fail .MissingField { offset: 0u64 } }
+    let .Some(pv) = pkgver else { fail .MissingField { offset: 0u64 } }
+    let .Some(pa) = pkgarch else { fail .MissingField { offset: 0u64 } }
+    let .Some(sh) = sha256 else { fail .MissingField { offset: 0u64 } }
+    let .Some(pk_n) = packager_name else { fail .MissingField { offset: 0u64 } }
+    let .Some(pk_e) = packager_email else { fail .MissingField { offset: 0u64 } }
+    let .Some(bd) = builddate else { fail .MissingField { offset: 0u64 } }
+    let .Some(bdir) = builddir else { fail .MissingField { offset: 0u64 } }
+
+    if f == .V1 {
+        if startdir.is_some() || buildtool.is_some() || buildtoolver.is_some() {
+            fail .UnknownField { offset: 0u64 }
+        }
+    } else {
+        if startdir.is_none() || buildtool.is_none() || buildtoolver.is_none() {
+            fail .MissingField { offset: 0u64 }
+        }
+    }
+
+    BuildInfo {
+        format: f,
+        pkgname: pn,
+        pkgbase: pb,
+        pkgver: pv,
+        pkgarch: pa,
+        pkgbuild_sha256sum: sh,
+        packager_name: pk_n,
+        packager_email: pk_e,
+        builddate: bd,
+        builddir: bdir,
+        startdir: startdir,
+        buildtool: buildtool,
+        buildtoolver: buildtoolver,
+        buildenv: buildenv,
+        options: options,
+        installed: installed,
+    }
+}
+
+/// Parse an owned [[BuildInfo]] from a `str`.
+pub fn BuildInfo.parse_str(s: str) -> BuildInfo fails { AlpmError } {
+    BuildInfo.parse_bytes(s)?
+}
+
+/// Canonical `.BUILDINFO` v1/v2 writer.
+@derive(Copy, Eq, Show)
+pub struct BuildInfoWriter {
+    pub trailing_newline: bool
+}
+
+/// Construct a default [[BuildInfoWriter]].
+@inline(always)
+pub fn BuildInfoWriter.default() -> BuildInfoWriter {
+    BuildInfoWriter { trailing_newline: true }
+}
+
+/// Append canonical `.BUILDINFO` representation of `b` into `buf`.
+pub fn BuildInfoWriter.push_into(w: BuildInfoWriter, b: BuildInfo, mut buf: std.bytes.Bytes) {
+    let fmt_str: str = if b.format == .V1 { "1" } else { "2" }
+    push_kv_line(mut buf, "format", fmt_str)
+    push_kv_line(mut buf, "pkgname", b.pkgname)
+    push_kv_line(mut buf, "pkgbase", b.pkgbase)
+    buf.push_str("pkgver = ")
+    b.pkgver.push_into(mut buf)
+    buf.push_byte(0x0Au8)
+    push_kv_line(mut buf, "pkgarch", b.pkgarch.to_str())
+    push_kv_line(mut buf, "pkgbuild_sha256sum", b.pkgbuild_sha256sum)
+    buf.push_str("packager = ")
+    buf.push_str(b.packager_name)
+    buf.push_str(" <")
+    buf.push_str(b.packager_email)
+    buf.push_str(">\n")
+    buf.push_str("builddate = ")
+    buf.push_i64(b.builddate)
+    buf.push_byte(0x0Au8)
+    push_kv_line(mut buf, "builddir", b.builddir)
+    if b.format == .V2 {
+        if b.startdir is .Some(sd) { push_kv_line(mut buf, "startdir", sd) }
+        if b.buildtool is .Some(bt) { push_kv_line(mut buf, "buildtool", bt) }
+        if b.buildtoolver is .Some(btv) { push_kv_line(mut buf, "buildtoolver", btv) }
+    }
+    for i in 0..b.buildenv.len() { push_kv_line(mut buf, "buildenv", b.buildenv[i]) }
+    for i in 0..b.options.len() { push_kv_line(mut buf, "options", b.options[i]) }
+    for i in 0..b.installed.len() { push_kv_line(mut buf, "installed", b.installed[i]) }
+    if !w.trailing_newline && buf.len() > 0u64 {
+        let trimmed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(buf.len() - 1u64)
+        let bs: [u8] = buf.view_of()
+        trimmed.push_bytes(bs[0u64..bs.len() - 1u64])
+        buf.clear()
+        buf.push_bytes(trimmed.view_of())
+    }
+}
+
+/// Serialize `b` into a canonical `.BUILDINFO` string.
+pub fn BuildInfoWriter.to_buildinfo(w: BuildInfoWriter, b: BuildInfo) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    w.push_into(b, mut buf)
+    buf.into_str_lossy()
+}

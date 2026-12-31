@@ -1,0 +1,1190 @@
+/// Arch Linux ALPM package names, architectures, version requirements,
+/// package relations, optional dependencies, ELF sonames (v1 & v2), packager,
+/// URL, backup paths, and extra-data (`xdata`) validators & owned types.
+///
+/// Mirrors `alpm-types` (`Name`, `Architecture`, `VersionComparison`,
+/// `VersionRequirement`, `PackageRelation`, `OptionalDependency`, `SonameV1`,
+/// `SonameV2`, `RelationOrSoname`, `Packager`, `ExtraDataEntry`, `PackageType`).
+/// All `*_view*` and `validate_*` functions execute with **0 heap allocations**.
+namespace alpm_pkg
+
+/// Return `true` when `b` is allowed as the first character of an ALPM package name
+/// (`alpm-package-name(7)`: `[A-Za-z0-9_@+]`).
+@inline(always)
+pub fn is_valid_name_start_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 0x5Fu8 || b == 0x40u8 || b == 0x2Bu8
+}
+
+/// Return `true` when `b` is allowed inside an ALPM package name
+/// (`alpm-package-name(7)`: `[A-Za-z0-9_@+.-]`).
+@inline(always)
+pub fn is_valid_name_byte(b: u8) -> bool {
+    is_valid_name_start_byte(b) || b == 0x2Du8 || b == 0x2Eu8
+}
+
+/// Validate an ALPM package name inside `data[span.start..span.end)` with **0 heap allocs**.
+@inline
+pub fn validate_name_span(data: [u8], span: Span) -> () fails { AlpmError } {
+    if span.is_empty() {
+        fail .InvalidName { offset: span.start }
+    }
+    if !is_valid_name_start_byte(data[span.start]) {
+        fail .InvalidName { offset: span.start }
+    }
+    let i: u64 = span.start + 1u64
+    while i < span.end {
+        if !is_valid_name_byte(data[i]) {
+            fail .InvalidName { offset: i }
+        }
+        i += 1u64
+    }
+}
+
+/// Validate an ALPM package name byte slice with **0 heap allocs**.
+@inline
+pub fn validate_name(s: [u8]) -> () fails { AlpmError } {
+    validate_name_span(s, Span.new(0u64, s.len()))?
+}
+
+/// Compact `@derive(Copy)` tag identifying known ALPM architectures without allocation.
+@derive(Copy, Eq, Show)
+pub enum ArchTag {
+    Any
+    Aarch64
+    Arm
+    Armv6h
+    Armv7h
+    I386
+    I486
+    I686
+    Loong64
+    Pentium4
+    Riscv32
+    Riscv64
+    X86_64
+    X86_64V2
+    X86_64V3
+    X86_64V4
+    Custom
+}
+
+/// Validate an ALPM architecture byte span (`alpm-architecture(7)`) and classify it
+/// into an [[ArchTag]] with **0 heap allocations**.
+///
+/// Rules matching `alpm-types::Architecture`:
+/// - Case-insensitive `"any"` -> `.Any`
+/// - Otherwise non-empty ASCII alphanumeric + `'_'` only; known architectures map
+///   to their dedicated variant and other valid identifiers map to `.Custom`.
+@inline
+pub fn parse_arch_tag_span(data: [u8], span: Span) -> ArchTag fails { AlpmError } {
+    if span.is_empty() {
+        fail .InvalidArchitecture { offset: span.start }
+    }
+    let s: [u8] = span.slice(data)
+    if eq_ignore_ascii_case_bytes(s, "any") {
+        return .Any
+    }
+    let i: u64 = span.start
+    while i < span.end {
+        let b: u8 = data[i]
+        if !is_ascii_alnum(b) && b != 0x5Fu8 {
+            fail .InvalidArchitecture { offset: i }
+        }
+        i += 1u64
+    }
+    if std.bytes.eq(s, "x86_64") { return .X86_64 }
+    if std.bytes.eq(s, "aarch64") { return .Aarch64 }
+    if std.bytes.eq(s, "arm") { return .Arm }
+    if std.bytes.eq(s, "armv6h") { return .Armv6h }
+    if std.bytes.eq(s, "armv7h") { return .Armv7h }
+    if std.bytes.eq(s, "i386") { return .I386 }
+    if std.bytes.eq(s, "i486") { return .I486 }
+    if std.bytes.eq(s, "i686") { return .I686 }
+    if std.bytes.eq(s, "loong64") { return .Loong64 }
+    if std.bytes.eq(s, "pentium4") { return .Pentium4 }
+    if std.bytes.eq(s, "riscv32") { return .Riscv32 }
+    if std.bytes.eq(s, "riscv64") { return .Riscv64 }
+    if std.bytes.eq(s, "x86_64_v2") { return .X86_64V2 }
+    if std.bytes.eq(s, "x86_64_v3") { return .X86_64V3 }
+    if std.bytes.eq(s, "x86_64_v4") { return .X86_64V4 }
+    .Custom
+}
+
+/// Owned ALPM architecture representation (`alpm-architecture(7)`).
+@derive(Eq, Show)
+pub enum Architecture {
+    Any
+    Aarch64
+    Arm
+    Armv6h
+    Armv7h
+    I386
+    I486
+    I686
+    Loong64
+    Pentium4
+    Riscv32
+    Riscv64
+    X86_64
+    X86_64V2
+    X86_64V3
+    X86_64V4
+    Custom(str)
+}
+
+/// Parse an owned [[Architecture]] from `s`.
+pub fn Architecture.parse(s: str) -> Architecture fails { AlpmError } {
+    let tag: ArchTag = parse_arch_tag_span(s, Span.new(0u64, s.len()))?
+    match tag {
+        .Any => .Any,
+        .Aarch64 => .Aarch64,
+        .Arm => .Arm,
+        .Armv6h => .Armv6h,
+        .Armv7h => .Armv7h,
+        .I386 => .I386,
+        .I486 => .I486,
+        .I686 => .I686,
+        .Loong64 => .Loong64,
+        .Pentium4 => .Pentium4,
+        .Riscv32 => .Riscv32,
+        .Riscv64 => .Riscv64,
+        .X86_64 => .X86_64,
+        .X86_64V2 => .X86_64V2,
+        .X86_64V3 => .X86_64V3,
+        .X86_64V4 => .X86_64V4,
+        .Custom => .Custom(s.clone()),
+    }
+}
+
+/// Return the canonical string representation of an [[Architecture]].
+pub fn Architecture.to_str(a: Architecture) -> str {
+    match a {
+        .Any => "any",
+        .Aarch64 => "aarch64",
+        .Arm => "arm",
+        .Armv6h => "armv6h",
+        .Armv7h => "armv7h",
+        .I386 => "i386",
+        .I486 => "i486",
+        .I686 => "i686",
+        .Loong64 => "loong64",
+        .Pentium4 => "pentium4",
+        .Riscv32 => "riscv32",
+        .Riscv64 => "riscv64",
+        .X86_64 => "x86_64",
+        .X86_64V2 => "x86_64_v2",
+        .X86_64V3 => "x86_64_v3",
+        .X86_64V4 => "x86_64_v4",
+        .Custom(s) => s.clone(),
+    }
+}
+
+/// Return `true` when `a` is `Architecture.Any`.
+@inline(always)
+pub fn Architecture.is_any(a: Architecture) -> bool {
+    a is .Any
+}
+
+/// Comparison operator for an ALPM [[VersionRequirement]] (`alpm-comparison(7)`).
+@derive(Copy, Eq, Show)
+pub enum VersionOp {
+    Less
+    LessOrEqual
+    Equal
+    GreaterOrEqual
+    Greater
+}
+
+/// Format [[VersionOp]] as `<`, `<=`, `=`, `>=`, or `>`.
+@inline
+pub fn VersionOp.as_str(op: VersionOp) -> str {
+    match op {
+        .Less => "<",
+        .LessOrEqual => "<=",
+        .Equal => "=",
+        .GreaterOrEqual => ">=",
+        .Greater => ">",
+    }
+}
+
+/// Return `true` when comparison result `ord` (`actual.cmp(required)`) satisfies `op`.
+@inline
+pub fn VersionOp.is_compatible_with(op: VersionOp, ord: Ordering) -> bool {
+    match (op, ord) {
+        (.Less, .Less) => true,
+        (.LessOrEqual, .Less) | (.LessOrEqual, .Equal) => true,
+        (.Equal, .Equal) => true,
+        (.GreaterOrEqual, .Greater) | (.GreaterOrEqual, .Equal) => true,
+        (.Greater, .Greater) => true,
+        _ => false,
+    }
+}
+
+/// Parse a [[VersionOp]] starting at `data[pos..end)`, returning `(op, next_pos)`.
+@inline
+priv fn parse_version_op_at(data: [u8], pos: u64, end: u64) -> (VersionOp, u64) fails { AlpmError } {
+    if pos >= end {
+        fail .InvalidRelation { kind: .InvalidOperator, offset: pos }
+    }
+    let b0: u8 = data[pos]
+    let op: VersionOp = .Equal
+    let next_p: u64 = pos
+    if b0 == 0x3Cu8 {
+        if pos + 1u64 < end && data[pos + 1u64] == 0x3Du8 {
+            op = .LessOrEqual
+            next_p = pos + 2u64
+        } else {
+            op = .Less
+            next_p = pos + 1u64
+        }
+    } else if b0 == 0x3Eu8 {
+        if pos + 1u64 < end && data[pos + 1u64] == 0x3Du8 {
+            op = .GreaterOrEqual
+            next_p = pos + 2u64
+        } else {
+            op = .Greater
+            next_p = pos + 1u64
+        }
+    } else if b0 == 0x3Du8 {
+        op = .Equal
+        next_p = pos + 1u64
+    } else {
+        fail .InvalidRelation { kind: .InvalidOperator, offset: pos }
+    }
+    // Reject doubled/malformed operators like `<<`, `==`, `<>`, `=>`.
+    if next_p < end {
+        let nb: u8 = data[next_p]
+        if nb == 0x3Cu8 || nb == 0x3Eu8 || nb == 0x3Du8 {
+            fail .InvalidRelation { kind: .InvalidOperator, offset: next_p }
+        }
+    }
+    (op, next_p)
+}
+
+/// Zero-allocation parsed view of an ALPM package relation `name[<op><version>]`.
+@derive(Eq, Show)
+pub struct PackageRelationView {
+    pub name: Span
+    pub op: Option<VersionOp>
+    pub version: Option<AlpmVersionView>
+}
+
+/// Parse a [[PackageRelationView]] inside `data[span.start..span.end)` with **0 heap allocs**.
+@inline
+pub fn parse_relation_view_span(data: [u8], span: Span) -> PackageRelationView fails { AlpmError } {
+    let start: u64 = span.start
+    let end: u64 = span.end
+    if start >= end {
+        fail .InvalidRelation { kind: .EmptyName, offset: start }
+    }
+    if !is_valid_name_start_byte(data[start]) {
+        fail .InvalidRelation { kind: .InvalidNameStart, offset: start }
+    }
+    let i: u64 = start + 1u64
+    while i < end && is_valid_name_byte(data[i]) {
+        i += 1u64
+    }
+    let name_span: Span = Span.new(start, i)
+    if i >= end {
+        return PackageRelationView { name: name_span, op: .None, version: .None }
+    }
+    let (op, ver_start): (VersionOp, u64) = parse_version_op_at(data, i, end)?
+    let ver: AlpmVersionView = parse_version_view_span(data, Span.new(ver_start, end)) catch {
+        AlpmError.InvalidVersion { offset, .. } => fail .InvalidRelation { kind: .InvalidVersion, offset: offset },
+        e => fail e,
+    }
+    PackageRelationView { name: name_span, op: .Some(op), version: .Some(ver) }
+}
+
+/// Parse a [[PackageRelationView]] from `s` with **0 heap allocs**.
+@inline
+pub fn parse_relation_view(s: [u8]) -> PackageRelationView fails { AlpmError } {
+    parse_relation_view_span(s, Span.new(0u64, s.len()))?
+}
+
+/// Return `true` when installed `(pkg_name, pkg_ver)` satisfies `rel` (0 heap allocs).
+///
+/// Mirrors `alpm-types::VersionRequirement::is_satisfied_by`: if the requirement
+/// omits `pkgrel`, the candidate's `pkgrel` is ignored (e.g. `foo=1` matches `foo 1-1`).
+@inline
+pub fn PackageRelationView.satisfied_by(
+    rel: PackageRelationView,
+    rel_buf: [u8],
+    pkg_name: [u8],
+    pkg_ver: AlpmVersionView,
+    pkg_buf: [u8],
+) -> bool {
+    if !rel.name.eq_bytes(rel_buf, pkg_name) {
+        return false
+    }
+    match (rel.op, rel.version) {
+        (.Some(op), .Some(req_ver)) => {
+            let ord: Ordering = if !req_ver.is_full() {
+                vercmp_views(pkg_ver, pkg_buf, req_ver, rel_buf)
+            } else {
+                cmp_version_views_strict(pkg_ver, pkg_buf, req_ver, rel_buf)
+            }
+            op.is_compatible_with(ord)
+        },
+        _ => true,
+    }
+}
+
+/// Zero-allocation parsed view of an ALPM optional dependency
+/// (`name[<op><version>][: description]`).
+@derive(Eq, Show)
+pub struct OptionalDependencyView {
+    pub relation: PackageRelationView
+    pub description: Option<Span>
+}
+
+/// Trim ASCII horizontal/line whitespace from both ends of `Span` inside `data`.
+@inline
+priv fn trim_ascii_span(data: [u8], start: u64, end: u64) -> Span {
+    let a: u64 = start
+    let b: u64 = end
+    while a < b && is_ascii_ws(data[a]) {
+        a += 1u64
+    }
+    while b > a && is_ascii_ws(data[b - 1u64]) {
+        b -= 1u64
+    }
+    Span.new(a, b)
+}
+
+/// Parse an [[OptionalDependencyView]] inside `data[span.start..span.end)`
+/// with **0 heap allocations**.
+///
+/// Disambiguates `:` identically to `alpm-types::OptionalDependency`:
+/// - `:` directly followed by non-whitespace inside a version is an epoch delimiter
+///   (e.g. `example>=1:17.0.1-5: my dependency`).
+/// - `:` followed by horizontal whitespace (`' '` or `'\t'`) starts the description
+///   (e.g. `example>1: 17.0.1-5 ambiguous.`).
+@inline
+pub fn parse_optdepend_view_span(data: [u8], span: Span) -> OptionalDependencyView fails { AlpmError } {
+    let start: u64 = span.start
+    let end: u64 = span.end
+    if start >= end {
+        fail .InvalidRelation { kind: .EmptyName, offset: start }
+    }
+    if !is_valid_name_start_byte(data[start]) {
+        fail .InvalidRelation { kind: .InvalidNameStart, offset: start }
+    }
+    let pos: u64 = start + 1u64
+    while pos < end && is_valid_name_byte(data[pos]) {
+        pos += 1u64
+    }
+    let name_span: Span = Span.new(start, pos)
+
+    let rel_op: Option<VersionOp> = .None
+    let rel_ver: Option<AlpmVersionView> = .None
+
+    if pos < end && (data[pos] == 0x3Cu8 || data[pos] == 0x3Eu8 || data[pos] == 0x3Du8) {
+        let (op, ver_start): (VersionOp, u64) = parse_version_op_at(data, pos, end)?
+        // Scan version until `:` (not followed by non-ws epoch) or end.
+        let vpos: u64 = ver_start
+        // Optional epoch: digits + ':' + non-ws char.
+        let p_dig: u64 = vpos
+        while p_dig < end && is_ascii_digit(data[p_dig]) {
+            p_dig += 1u64
+        }
+        if p_dig > vpos && p_dig < end && data[p_dig] == 0x3Au8
+            && p_dig + 1u64 < end && !is_ascii_ws(data[p_dig + 1u64])
+        {
+            vpos = p_dig + 1u64
+        }
+        // Scan pkgver bytes.
+        let pv_start: u64 = vpos
+        while vpos < end && is_valid_pkgver_byte(data[vpos]) {
+            vpos += 1u64
+        }
+        if vpos == pv_start {
+            fail .InvalidRelation { kind: .InvalidVersion, offset: pv_start }
+        }
+        // Optional `-pkgrel`.
+        if vpos < end && data[vpos] == 0x2Du8 {
+            vpos += 1u64
+            let r_start: u64 = vpos
+            while vpos < end && is_ascii_digit(data[vpos]) {
+                vpos += 1u64
+            }
+            if vpos == r_start {
+                fail .InvalidRelation { kind: .InvalidVersion, offset: r_start }
+            }
+            if vpos < end && data[vpos] == 0x2Eu8 {
+                vpos += 1u64
+                let m_start: u64 = vpos
+                while vpos < end && is_ascii_digit(data[vpos]) {
+                    vpos += 1u64
+                }
+                if vpos == m_start {
+                    fail .InvalidRelation { kind: .InvalidVersion, offset: m_start }
+                }
+            }
+        }
+        let ver: AlpmVersionView = parse_version_view_span(data, Span.new(ver_start, vpos)) catch {
+            AlpmError.InvalidVersion { offset, .. } => fail .InvalidRelation { kind: .InvalidVersion, offset: offset },
+            e => fail e,
+        }
+        rel_op = .Some(op)
+        rel_ver = .Some(ver)
+        pos = vpos
+    }
+
+    let rel: PackageRelationView = PackageRelationView { name: name_span, op: rel_op, version: rel_ver }
+    if pos >= end {
+        return OptionalDependencyView { relation: rel, description: .None }
+    }
+    if data[pos] != 0x3Au8 {
+        fail .InvalidRelation { kind: .TrailingInput, offset: pos }
+    }
+    pos += 1u64
+    // Colon must be followed by at least one ASCII space or tab.
+    if pos >= end || (data[pos] != 0x20u8 && data[pos] != 0x09u8) {
+        fail .InvalidRelation { kind: .MissingDescriptionSpace, offset: pos }
+    }
+    // Reject CR/LF inside description.
+    let k: u64 = pos
+    while k < end {
+        if data[k] == 0x0Au8 || data[k] == 0x0Du8 {
+            fail .InvalidRelation { kind: .TrailingInput, offset: k }
+        }
+        k += 1u64
+    }
+    let desc_span: Span = trim_ascii_span(data, pos, end)
+    let desc: Option<Span> = if desc_span.is_empty() { .None } else { .Some(desc_span) }
+    OptionalDependencyView { relation: rel, description: desc }
+}
+
+/// ELF architecture bit width (`32` or `64`) used in `alpm-sonamev1(7)`.
+@derive(Copy, Eq, Show)
+pub enum ElfArchFormat {
+    Bit32
+    Bit64
+}
+
+/// Format [[ElfArchFormat]] as `"32"` or `"64"`.
+@inline
+pub fn ElfArchFormat.as_str(a: ElfArchFormat) -> str {
+    match a {
+        .Bit32 => "32",
+        .Bit64 => "64",
+    }
+}
+
+/// Return `true` when `data[start..end)` is a valid ALPM `SharedObjectName`
+/// (valid `Name` ending with `.so`, at least 4 bytes e.g. `a.so`).
+@inline
+pub fn is_valid_shared_object_name_span(data: [u8], start: u64, end: u64) -> bool {
+    if end <= start + 3u64 {
+        return false
+    }
+    if data[end - 3u64] != 0x2Eu8 || data[end - 2u64] != 0x73u8 || data[end - 1u64] != 0x6Fu8 {
+        return false
+    }
+    if !is_valid_name_start_byte(data[start]) {
+        return false
+    }
+    let i: u64 = start + 1u64
+    while i < end {
+        if !is_valid_name_byte(data[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation parsed view of an `alpm-sonamev1(7)` entry:
+/// - Basic: `libfoo.so` (`version_or_soname == .None`, `arch == .None`)
+/// - Unversioned: `libfoo.so=libfoo.so-64` (`is_unversioned == true`)
+/// - Explicit: `libfoo.so=2-64` (`is_unversioned == false`)
+@derive(Copy, Eq, Show)
+pub struct SonameV1View {
+    pub name: Span
+    pub version_or_soname: Option<Span>
+    pub arch: Option<ElfArchFormat>
+    pub is_unversioned: bool
+}
+
+/// Parse an `alpm-sonamev1(7)` view inside `data[span.start..span.end)` with **0 heap allocs**.
+@inline
+pub fn parse_soname_v1_view_span(data: [u8], span: Span) -> SonameV1View fails { AlpmError } {
+    let start: u64 = span.start
+    let end: u64 = span.end
+    let eq: u64 = std.bytes.find_byte(data, start, end, 0x3Du8)
+    if eq == end {
+        if !is_valid_shared_object_name_span(data, start, end) {
+            fail .InvalidRelation { kind: .InvalidSonameSuffix, offset: start }
+        }
+        return SonameV1View {
+            name: span,
+            version_or_soname: .None,
+            arch: .None,
+            is_unversioned: false,
+        }
+    }
+    if !is_valid_shared_object_name_span(data, start, eq) {
+        fail .InvalidRelation { kind: .InvalidSonameSuffix, offset: start }
+    }
+    let rhs_start: u64 = eq + 1u64
+    // Find the last `'-'` separating version/soname from `32`/`64`.
+    let dash: u64 = end
+    let k: u64 = end
+    while k > rhs_start {
+        k -= 1u64
+        if data[k] == 0x2Du8 {
+            dash = k
+            break
+        }
+    }
+    if dash == end || dash == rhs_start {
+        fail .InvalidRelation { kind: .MissingSonameArch, offset: rhs_start }
+    }
+    let arch_s: [u8] = data[dash + 1u64..end]
+    let elf_arch: ElfArchFormat = if std.bytes.eq(arch_s, "64") {
+        .Bit64
+    } else if std.bytes.eq(arch_s, "32") {
+        .Bit32
+    } else {
+        fail .InvalidRelation { kind: .InvalidElfArch, offset: dash + 1u64 }
+    }
+    let vs_span: Span = Span.new(rhs_start, dash)
+    let is_unver: bool = is_valid_shared_object_name_span(data, vs_span.start, vs_span.end)
+    if !is_unver {
+        // Must be a valid PackageVersion.
+        let p: u64 = vs_span.start
+        while p < vs_span.end {
+            if !is_valid_pkgver_byte(data[p]) {
+                fail .InvalidRelation { kind: .InvalidVersion, offset: p }
+            }
+            p += 1u64
+        }
+    }
+    SonameV1View {
+        name: Span.new(start, eq),
+        version_or_soname: .Some(vs_span),
+        arch: .Some(elf_arch),
+        is_unversioned: is_unver,
+    }
+}
+
+/// Zero-allocation parsed view of an `alpm-sonamev2(7)` entry (`<prefix>:<name>.so[.<version>]`).
+@derive(Copy, Eq, Show)
+pub struct SonameV2View {
+    pub prefix: Span
+    pub name: Span
+    pub version: Option<Span>
+}
+
+/// Parse an `alpm-sonamev2(7)` view inside `data[span.start..span.end)` with **0 heap allocs**.
+@inline
+pub fn parse_soname_v2_view_span(data: [u8], span: Span) -> SonameV2View fails { AlpmError } {
+    let start: u64 = span.start
+    let end: u64 = span.end
+    let colon: u64 = std.bytes.find_byte(data, start, end, 0x3Au8)
+    if colon == end || colon == start || colon + 1u64 >= end {
+        fail .InvalidRelation { kind: .InvalidSonameV2Prefix, offset: start }
+    }
+    validate_name_span(data, Span.new(start, colon)) catch {
+        AlpmError.InvalidName { offset } => fail .InvalidRelation { kind: .InvalidSonameV2Prefix, offset: offset },
+        e => fail e,
+    }
+    let soname_start: u64 = colon + 1u64
+    // Locate the last `.so` followed by end or `.` + valid pkgver.
+    let so_end: u64 = 0u64
+    let p: u64 = soname_start
+    while p + 3u64 <= end {
+        if data[p] == 0x2Eu8 && data[p + 1u64] == 0x73u8 && data[p + 2u64] == 0x6Fu8 {
+            let after: u64 = p + 3u64
+            if after == end || data[after] == 0x2Eu8 {
+                so_end = after
+            }
+        }
+        p += 1u64
+    }
+    if so_end == 0u64 || !is_valid_shared_object_name_span(data, soname_start, so_end) {
+        fail .InvalidRelation { kind: .InvalidSonameSuffix, offset: soname_start }
+    }
+    if so_end == end {
+        return SonameV2View {
+            prefix: Span.new(start, colon),
+            name: Span.new(soname_start, so_end),
+            version: .None,
+        }
+    }
+    let ver_start: u64 = so_end + 1u64
+    if ver_start >= end {
+        fail .InvalidRelation { kind: .InvalidVersion, offset: so_end }
+    }
+    let k: u64 = ver_start
+    while k < end {
+        if !is_valid_pkgver_byte(data[k]) {
+            fail .InvalidRelation { kind: .InvalidVersion, offset: k }
+        }
+        k += 1u64
+    }
+    SonameV2View {
+        prefix: Span.new(start, colon),
+        name: Span.new(soname_start, so_end),
+        version: .Some(Span.new(ver_start, end)),
+    }
+}
+
+/// Zero-allocation composite view matching `alpm-types::RelationOrSoname`
+/// (tries `SonameV2`, then `SonameV1`, then `PackageRelation`).
+@derive(Eq, Show)
+pub enum RelationOrSonameView {
+    Relation(PackageRelationView)
+    SonameV1(SonameV1View)
+    SonameV2(SonameV2View)
+}
+
+/// Parse a [[RelationOrSonameView]] inside `data[span.start..span.end)` with **0 heap allocs**.
+@inline
+pub fn parse_relation_or_soname_view_span(data: [u8], span: Span) -> RelationOrSonameView fails { AlpmError } {
+    // Try SonameV2 first (contains ':' before any comparison operator).
+    let colon: u64 = std.bytes.find_byte(data, span.start, span.end, 0x3Au8)
+    if colon < span.end {
+        let maybe_v2: Option<SonameV2View> = try { .Some(parse_soname_v2_view_span(data, span)?) } catch {
+            AlpmError.InvalidRelation { .. } | AlpmError.InvalidName { .. } => .None,
+            e => fail e,
+        }
+        if maybe_v2 is .Some(v2) {
+            return .SonameV2(v2)
+        }
+    }
+    // Try SonameV1 next.
+    let maybe_v1: Option<SonameV1View> = try { .Some(parse_soname_v1_view_span(data, span)?) } catch {
+        AlpmError.InvalidRelation { .. } => .None,
+        e => fail e,
+    }
+    if maybe_v1 is .Some(v1) {
+        return .SonameV1(v1)
+    }
+    // Fallback to PackageRelation.
+    let rel: PackageRelationView = parse_relation_view_span(data, span)?
+    .Relation(rel)
+}
+
+/// Zero-allocation parsed view of an ALPM packager (`Name <email>`).
+@derive(Copy, Eq, Show)
+pub struct PackagerView {
+    pub name: Span
+    pub email: Span
+}
+
+/// Validate and parse a `Packager` (`Name <email>`) inside `data[span.start..span.end)`
+/// with **0 heap allocations**.
+@inline
+pub fn parse_packager_view_span(data: [u8], span: Span) -> PackagerView fails { AlpmError } {
+    let start: u64 = span.start
+    let end: u64 = span.end
+    while start < end && (data[start] == 0x20u8 || data[start] == 0x09u8) {
+        start += 1u64
+    }
+    if start >= end || data[start] == 0x3Cu8 {
+        fail .InvalidPackager { offset: start }
+    }
+    let lt: u64 = std.bytes.find_byte(data, start, end, 0x3Cu8)
+    if lt == end {
+        fail .InvalidPackager { offset: start }
+    }
+    let name_span: Span = trim_ascii_span(data, start, lt)
+    if name_span.is_empty() {
+        fail .InvalidPackager { offset: start }
+    }
+    let email_start: u64 = lt + 1u64
+    let gt: u64 = std.bytes.find_byte(data, email_start, end, 0x3Eu8)
+    if gt == end || gt + 1u64 != end {
+        fail .InvalidPackager { offset: email_start }
+    }
+    if gt <= email_start {
+        fail .InvalidPackager { offset: email_start }
+    }
+    // Validate email local@domain structure.
+    let at: u64 = std.bytes.find_byte(data, email_start, gt, 0x40u8)
+    if at == gt || at == email_start || at + 1u64 >= gt {
+        fail .InvalidPackager { offset: email_start }
+    }
+    let k: u64 = email_start
+    while k < gt {
+        let b: u8 = data[k]
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == 0x3Cu8 || b == 0x3Eu8 {
+            fail .InvalidPackager { offset: k }
+        }
+        k += 1u64
+    }
+    PackagerView { name: name_span, email: Span.new(email_start, gt) }
+}
+
+/// Validate a URL (`scheme://...` or `scheme:...` with ASCII scheme) with **0 heap allocs**.
+@inline
+pub fn validate_url_span(data: [u8], span: Span) -> () fails { AlpmError } {
+    let start: u64 = span.start
+    let end: u64 = span.end
+    if start >= end || !is_ascii_alpha(data[start]) {
+        fail .InvalidUrl { offset: start }
+    }
+    let colon: u64 = std.bytes.find_byte(data, start, end, 0x3Au8)
+    if colon == end || colon + 1u64 >= end {
+        fail .InvalidUrl { offset: start }
+    }
+    let i: u64 = start + 1u64
+    while i < colon {
+        let b: u8 = data[i]
+        if !is_ascii_alnum(b) && b != 0x2Bu8 && b != 0x2Du8 && b != 0x2Eu8 {
+            fail .InvalidUrl { offset: i }
+        }
+        i += 1u64
+    }
+    // Reject ASCII control chars or spaces in URL.
+    let j: u64 = colon + 1u64
+    while j < end {
+        let b: u8 = data[j]
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            fail .InvalidUrl { offset: j }
+        }
+        j += 1u64
+    }
+}
+
+/// Validate a relative file path (no leading `/`, no trailing `/`, non-empty)
+/// for `.PKGINFO` `backup` entries with **0 heap allocs**.
+@inline
+pub fn validate_relative_file_path_span(data: [u8], span: Span) -> () fails { AlpmError } {
+    if span.is_empty() {
+        fail .InvalidPath { offset: span.start }
+    }
+    if data[span.start] == 0x2Fu8 {
+        fail .InvalidPath { offset: span.start }
+    }
+    if data[span.end - 1u64] == 0x2Fu8 {
+        fail .InvalidPath { offset: span.end - 1u64 }
+    }
+}
+
+/// Validate an absolute path (starts with `/`) for `.BUILDINFO` `builddir`/`startdir`.
+@inline
+pub fn validate_absolute_path_span(data: [u8], span: Span) -> () fails { AlpmError } {
+    if span.is_empty() || data[span.start] != 0x2Fu8 {
+        fail .InvalidPath { offset: span.start }
+    }
+}
+
+/// Package type recorded in `.PKGINFO` v2 `xdata = pkgtype=<type>`.
+@derive(Copy, Eq, Show)
+pub enum PackageType {
+    Package
+    Split
+    Debug
+    Source
+}
+
+/// Parse [[PackageType]] from bytes with **0 heap allocs**.
+@inline
+pub fn parse_package_type_bytes(bs: [u8], offset: u64) -> PackageType fails { AlpmError } {
+    if std.bytes.eq(bs, "pkg") { return .Package }
+    if std.bytes.eq(bs, "split") { return .Split }
+    if std.bytes.eq(bs, "debug") { return .Debug }
+    if std.bytes.eq(bs, "src") { return .Source }
+    fail .Syntax { kind: .InvalidPkgType, offset: offset }
+}
+
+/// Format [[PackageType]] as `"pkg"`, `"split"`, `"debug"`, or `"src"`.
+@inline
+pub fn PackageType.as_str(pt: PackageType) -> str {
+    match pt {
+        .Package => "pkg",
+        .Split => "split",
+        .Debug => "debug",
+        .Source => "src",
+    }
+}
+
+/// Zero-allocation parsed view of an `xdata` entry (`key=value`).
+@derive(Copy, Eq, Show)
+pub struct ExtraDataEntryView {
+    pub key: Span
+    pub value: Span
+}
+
+/// Parse `key=value` inside `data[span.start..span.end)` with **0 heap allocs**.
+@inline
+pub fn parse_xdata_entry_view_span(data: [u8], span: Span) -> ExtraDataEntryView fails { AlpmError } {
+    let start: u64 = span.start
+    let end: u64 = span.end
+    if start >= end || data[start] == 0x3Du8 {
+        fail .InvalidExtraData { offset: start }
+    }
+    let eq: u64 = std.bytes.find_byte(data, start, end, 0x3Du8)
+    if eq == end {
+        fail .InvalidExtraData { offset: start }
+    }
+    let kspan: Span = trim_ascii_span(data, start, eq)
+    let vspan: Span = trim_ascii_span(data, eq + 1u64, end)
+    if kspan.is_empty() || vspan.is_empty() {
+        fail .InvalidExtraData { offset: eq }
+    }
+    ExtraDataEntryView { key: kspan, value: vspan }
+}
+
+/// Parse signed `i64` builddate from `data[span.start..span.end)` with **0 heap allocs**.
+@inline
+pub fn parse_builddate_span(data: [u8], span: Span) -> i64 fails { AlpmError } {
+    let start: u64 = span.start
+    let end: u64 = span.end
+    if start >= end {
+        fail .InvalidBuildDate { offset: start }
+    }
+    let neg: bool = data[start] == 0x2Du8
+    let p: u64 = if neg { start + 1u64 } else { start }
+    if p >= end {
+        fail .InvalidBuildDate { offset: start }
+    }
+    let acc: u64 = 0u64
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    while p < end {
+        let b: u8 = data[p]
+        if !is_ascii_digit(b) {
+            fail .InvalidBuildDate { offset: p }
+        }
+        let d: u64 = (b - 0x30u8).to_u64()
+        if acc > (limit - d) / 10u64 {
+            fail .InvalidBuildDate { offset: p }
+        }
+        acc = acc * 10u64 + d
+        p += 1u64
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            std.i64.MIN
+        } else {
+            0i64 - acc.to_i64()
+        }
+    } else {
+        acc.to_i64()
+    }
+}
+
+/// Parse unsigned `u64` installed size from `data[span.start..span.end)` with **0 heap allocs**.
+@inline
+pub fn parse_size_span(data: [u8], span: Span) -> u64 fails { AlpmError } {
+    let start: u64 = span.start
+    let end: u64 = span.end
+    if start >= end {
+        fail .InvalidSize { offset: start }
+    }
+    let acc: u64 = 0u64
+    let p: u64 = start
+    while p < end {
+        let b: u8 = data[p]
+        if !is_ascii_digit(b) {
+            fail .InvalidSize { offset: p }
+        }
+        let d: u64 = (b - 0x30u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .InvalidSize { offset: p }
+        }
+        acc = acc * 10u64 + d
+        p += 1u64
+    }
+    acc
+}
+
+/// Validate a 64-character hexadecimal SHA-256 checksum string (0 heap allocs).
+@inline
+pub fn validate_sha256_hex_span(data: [u8], span: Span) -> () fails { AlpmError } {
+    if span.len() != 64u64 {
+        fail .Syntax { kind: .InvalidFieldValue, offset: span.start }
+    }
+    let i: u64 = span.start
+    while i < span.end {
+        let b: u8 = data[i]
+        let is_hex: bool = is_ascii_digit(b)
+            || (b >= 0x61u8 && b <= 0x66u8)
+            || (b >= 0x41u8 && b <= 0x46u8)
+        if !is_hex {
+            fail .Syntax { kind: .InvalidFieldValue, offset: i }
+        }
+        i += 1u64
+    }
+}
+
+// =============================================================================
+// Owned Relation & Soname Types
+// =============================================================================
+
+/// Owned ALPM version requirement (`<op><version>`, e.g. `>=1.5-3`).
+@derive(Eq, Show)
+pub struct VersionRequirement {
+    pub op: VersionOp
+    pub version: AlpmVersion
+}
+
+/// Parse an owned [[VersionRequirement]] (e.g. `>=1.5`, `=1:2.0-1`).
+pub fn VersionRequirement.parse(s: str) -> VersionRequirement fails { AlpmError } {
+    let end: u64 = s.len()
+    let (op, ver_start): (VersionOp, u64) = parse_version_op_at(s, 0u64, end)?
+    let vv: AlpmVersionView = parse_version_view_span(s, Span.new(ver_start, end)) catch {
+        AlpmError.InvalidVersion { offset, .. } => fail .InvalidRelation { kind: .InvalidVersion, offset: offset },
+        e => fail e,
+    }
+    let ver: AlpmVersion = AlpmVersion.from_view(vv, s)?
+    VersionRequirement { op: op, version: ver }
+}
+
+/// Return `true` when `ver` satisfies `req` (`alpm-types::VersionRequirement::is_satisfied_by`).
+pub fn VersionRequirement.is_satisfied_by(req: VersionRequirement, ver: AlpmVersion) -> bool {
+    let ord: Ordering = if req.version.pkgrel_major.is_none() {
+        ver.vercmp(req.version)
+    } else {
+        ver.cmp_strict(req.version)
+    }
+    req.op.is_compatible_with(ord)
+}
+
+/// Return `true` when there exists at least one version satisfying both `a` and `b`
+/// (exact parity with `alpm-types::VersionRequirement::is_intersection`).
+pub fn VersionRequirement.is_intersection(a: VersionRequirement, b: VersionRequirement) -> bool {
+    let ord: Ordering = a.version.cmp_strict(b.version)
+    match a.op {
+        .Less => match ord {
+            .Less | .Equal => b.op == .Less || b.op == .LessOrEqual,
+            .Greater => true,
+        },
+        .LessOrEqual => match ord {
+            .Less => b.op == .Less || b.op == .LessOrEqual,
+            .Equal => b.op == .Less || b.op == .LessOrEqual || b.op == .Equal || b.op == .GreaterOrEqual,
+            .Greater => true,
+        },
+        .Equal => match ord {
+            .Equal => b.op == .LessOrEqual || b.op == .Equal || b.op == .GreaterOrEqual,
+            .Less | .Greater => false,
+        },
+        .GreaterOrEqual => match ord {
+            .Less => true,
+            .Equal => b.op == .LessOrEqual || b.op == .Equal || b.op == .GreaterOrEqual || b.op == .Greater,
+            .Greater => b.op == .GreaterOrEqual || b.op == .Greater,
+        },
+        .Greater => match ord {
+            .Less => true,
+            .Equal | .Greater => b.op == .GreaterOrEqual || b.op == .Greater,
+        },
+    }
+}
+
+/// Format [[VersionRequirement]] canonically (e.g. `>=1.5-1`).
+pub fn VersionRequirement.to_str(req: VersionRequirement) -> str {
+    let v: str = req.version.to_str()
+    "${req.op.as_str()}${v}"
+}
+
+/// Owned ALPM package relation (`name[<op><version>]`).
+@derive(Eq, Show)
+pub struct PackageRelation {
+    pub name: str
+    pub requirement: Option<VersionRequirement>
+}
+
+/// Parse an owned [[PackageRelation]].
+pub fn PackageRelation.parse(s: str) -> PackageRelation fails { AlpmError } {
+    let rv: PackageRelationView = parse_relation_view(s)?
+    let name: str = std.text.from_utf8_slice(rv.name.slice(s)) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: rv.name.start },
+    }
+    let req: Option<VersionRequirement> = match (rv.op, rv.version) {
+        (.Some(op), .Some(vv)) => .Some(VersionRequirement { op: op, version: AlpmVersion.from_view(vv, s)? }),
+        _ => .None,
+    }
+    PackageRelation { name: name, requirement: req }
+}
+
+/// Return `true` when installed `(pkg_name, pkg_ver)` satisfies `rel`.
+pub fn PackageRelation.satisfied_by(rel: PackageRelation, pkg_name: str, pkg_ver: AlpmVersion) -> bool {
+    if rel.name != pkg_name {
+        return false
+    }
+    if rel.requirement is .Some(req) {
+        req.is_satisfied_by(pkg_ver)
+    } else {
+        true
+    }
+}
+
+/// Format [[PackageRelation]] canonically.
+pub fn PackageRelation.to_str(rel: PackageRelation) -> str {
+    if rel.requirement is .Some(req) {
+        let r: str = req.to_str()
+        "${rel.name}${r}"
+    } else {
+        rel.name.clone()
+    }
+}
+
+/// Owned ALPM optional dependency (`relation[: description]`).
+@derive(Eq, Show)
+pub struct OptionalDependency {
+    pub relation: PackageRelation
+    pub description: Option<str>
+}
+
+/// Parse an owned [[OptionalDependency]].
+pub fn OptionalDependency.parse(s: str) -> OptionalDependency fails { AlpmError } {
+    let ov: OptionalDependencyView = parse_optdepend_view_span(s, Span.new(0u64, s.len()))?
+    let name: str = std.text.from_utf8_slice(ov.relation.name.slice(s)) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: ov.relation.name.start },
+    }
+    let req: Option<VersionRequirement> = match (ov.relation.op, ov.relation.version) {
+        (.Some(op), .Some(vv)) => .Some(VersionRequirement { op: op, version: AlpmVersion.from_view(vv, s)? }),
+        _ => .None,
+    }
+    let desc: Option<str> = if ov.description is .Some(ds) {
+        let d: str = std.text.from_utf8_slice(ds.slice(s)) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { offset: ds.start },
+        }
+        .Some(d)
+    } else {
+        .None
+    }
+    OptionalDependency {
+        relation: PackageRelation { name: name, requirement: req },
+        description: desc,
+    }
+}
+
+/// Format [[OptionalDependency]] canonically.
+pub fn OptionalDependency.to_str(od: OptionalDependency) -> str {
+    let r: str = od.relation.to_str()
+    if od.description is .Some(d) {
+        "${r}: ${d}"
+    } else {
+        r
+    }
+}
+
+/// Owned ALPM `SonameV1` (`libfoo.so`, `libfoo.so=2-64`, `libfoo.so=libfoo.so-64`).
+@derive(Eq, Show)
+pub enum SonameV1 {
+    Basic { name: str }
+    Unversioned { name: str, soname: str, arch: ElfArchFormat }
+    Explicit { name: str, version: str, arch: ElfArchFormat }
+}
+
+/// Parse an owned [[SonameV1]].
+pub fn SonameV1.parse(s: str) -> SonameV1 fails { AlpmError } {
+    let sv: SonameV1View = parse_soname_v1_view_span(s, Span.new(0u64, s.len()))?
+    let name: str = std.text.from_utf8_slice(sv.name.slice(s)) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: sv.name.start },
+    }
+    match (sv.version_or_soname, sv.arch) {
+        (.Some(vs), .Some(arch)) => {
+            let v: str = std.text.from_utf8_slice(vs.slice(s)) catch {
+                std.Malformed { .. } => fail .InvalidUtf8 { offset: vs.start },
+            }
+            if sv.is_unversioned {
+                .Unversioned { name: name, soname: v, arch: arch }
+            } else {
+                .Explicit { name: name, version: v, arch: arch }
+            }
+        },
+        _ => .Basic { name: name },
+    }
+}
+
+/// Format [[SonameV1]] canonically.
+pub fn SonameV1.to_str(s: SonameV1) -> str {
+    match s {
+        .Basic { name } => name.clone(),
+        .Unversioned { name, soname, arch } => "${name}=${soname}-${arch.as_str()}",
+        .Explicit { name, version, arch } => "${name}=${version}-${arch.as_str()}",
+    }
+}
+
+/// Owned ALPM `SonameV2` (`<prefix>:<name>.so[.<version>]`, e.g. `lib:libfoo.so.2`).
+@derive(Eq, Show)
+pub struct SonameV2 {
+    pub prefix: str
+    pub name: str
+    pub version: Option<str>
+}
+
+/// Parse an owned [[SonameV2]].
+pub fn SonameV2.parse(s: str) -> SonameV2 fails { AlpmError } {
+    let sv: SonameV2View = parse_soname_v2_view_span(s, Span.new(0u64, s.len()))?
+    let prefix: str = std.text.from_utf8_slice(sv.prefix.slice(s)) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: sv.prefix.start },
+    }
+    let name: str = std.text.from_utf8_slice(sv.name.slice(s)) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: sv.name.start },
+    }
+    let ver: Option<str> = if sv.version is .Some(vs) {
+        let v: str = std.text.from_utf8_slice(vs.slice(s)) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { offset: vs.start },
+        }
+        .Some(v)
+    } else {
+        .None
+    }
+    SonameV2 { prefix: prefix, name: name, version: ver }
+}
+
+/// Format [[SonameV2]] canonically.
+pub fn SonameV2.to_str(s: SonameV2) -> str {
+    if s.version is .Some(v) {
+        "${s.prefix}:${s.name}.${v}"
+    } else {
+        "${s.prefix}:${s.name}"
+    }
+}
+
+/// Owned composite `RelationOrSoname` (`PackageRelation` | `SonameV1` | `SonameV2`).
+@derive(Eq, Show)
+pub enum RelationOrSoname {
+    Relation(PackageRelation)
+    SonameV1(SonameV1)
+    SonameV2(SonameV2)
+}
+
+/// Parse an owned [[RelationOrSoname]].
+pub fn RelationOrSoname.parse(s: str) -> RelationOrSoname fails { AlpmError } {
+    let rv: RelationOrSonameView = parse_relation_or_soname_view_span(s, Span.new(0u64, s.len()))?
+    match rv {
+        .SonameV2(_) => .SonameV2(SonameV2.parse(s)?),
+        .SonameV1(_) => .SonameV1(SonameV1.parse(s)?),
+        .Relation(_) => .Relation(PackageRelation.parse(s)?),
+    }
+}
+
+/// Format [[RelationOrSoname]] canonically.
+pub fn RelationOrSoname.to_str(r: RelationOrSoname) -> str {
+    match r {
+        .Relation(rel) => rel.to_str(),
+        .SonameV1(s1) => s1.to_str(),
+        .SonameV2(s2) => s2.to_str(),
+    }
+}
+
+/// Owned `xdata` (`key=value`) entry for `.PKGINFO` v2.
+@derive(Eq, Show)
+pub struct ExtraDataEntry {
+    pub key: str
+    pub value: str
+}
+
+/// Parse an owned [[ExtraDataEntry]].
+pub fn ExtraDataEntry.parse(s: str) -> ExtraDataEntry fails { AlpmError } {
+    let ev: ExtraDataEntryView = parse_xdata_entry_view_span(s, Span.new(0u64, s.len()))?
+    let k: str = std.text.from_utf8_slice(ev.key.slice(s)) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: ev.key.start },
+    }
+    let v: str = std.text.from_utf8_slice(ev.value.slice(s)) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: ev.value.start },
+    }
+    ExtraDataEntry { key: k, value: v }
+}
+
+/// Format [[ExtraDataEntry]] as `key=value`.
+pub fn ExtraDataEntry.to_str(e: ExtraDataEntry) -> str {
+    "${e.key}=${e.value}"
+}

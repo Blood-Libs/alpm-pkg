@@ -1,0 +1,174 @@
+# `alpm_pkg` — Pure Blood Zero-Alloc Arch Linux ALPM (`vercmp`, `.PKGINFO`, `.BUILDINFO`, `.SRCINFO`) Library
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/alpm-pkg@v0.1.0 --name alpm_pkg` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Clean-room, sans-I/O, zero-allocation **Arch Linux ALPM** package metadata and
+versioning library in pure **Blood `v0.0.26`**, covering **`vercmp`**
+(`alpm_pkg_vercmp`), **`.PKGINFO` v1/v2**, **`.BUILDINFO` v1/v2**, **`.SRCINFO`**
+(with split packages & architecture-specific overrides), **package relations**,
+and **ELF sonames (v1/v2)** with semantic parity against the official Arch Linux
+ALPM Rust crates ([`alpm-types` `0.14.0`/`0.13.0`, `alpm-pkginfo` `0.7.0`,
+`alpm-srcinfo` `0.7.0`, `alpm-buildinfo` `0.6.0`](https://gitlab.archlinux.org/archlinux/alpm/alpm))
+and `libalpm`/`pacman`.
+
+## Capabilities & Scope
+
+- **Zero-Allocation ALPM Version & `vercmp` Engine (`version.blood`):**
+  - Compact 48-byte `@derive(Copy)` `AlpmVersionView` (`[epoch:]pkgver[-pkgrel]`)
+    and 24-byte `PkgRelView` (`major[.minor]`), plus owned `AlpmVersion`.
+  - Exact official `alpm_pkg_vercmp` (`vercmp_pkgver_bytes`, `vercmp_views`,
+    `vercmp_str`, `vercmp_i8`) plus strict total-order `cmp_version_views_strict`:
+    - Implicit `epoch = 0`, delimiter-count precedence (`1..0 > 1.2`), trailing
+      delimiters (`1.0 < 1.0. < 1.0.0`, `1.0.. == 1.0.`, `1.0. > 1.0.alpha.0`),
+      alphabetic pre-release sub-segments (`1.0a < 1.0b < 1.0beta < 1.0p < 1.0pre < 1.0rc < 1.0 < 1.0.a < 1.0.1`),
+      and `pkgrel` sub-releases (`1 < 1.0 < 1.1 < 1.2 < 1.10 < 2`).
+    - Arbitrary-length numeric comparison ignoring leading zeros with **0 heap
+      allocations** and **no `usize` overflow** (unlike 32-bit `usize::from_str`
+      in `wasm32`).
+  - Zero-allocation `format_version_into` and `AlpmVersion.to_str` round-trip.
+- **Zero-Allocation SIMD `.PKGINFO` & `.BUILDINFO` Streaming (`stream.blood`):**
+  - `@derive(Copy)` `PkgInfoLineIter` and `KvLineSpan`, `scan_pkginfo_summary`,
+    `fold_pkginfo_stream`, and `fold_pkginfo_bundle_counted` (for `"ALP1"`
+    multi-package bundles) powered by SIMD `std.bytes.find_byte` and
+    `std.bytes.is_valid_utf8`, all proven at `@budget(max_heap_allocs: 0)`.
+- **Owned `.PKGINFO` v1/v2 & `.BUILDINFO` v1/v2 DOM + Writers (`pkginfo.blood`):**
+  - Auto-detects `.PKGINFO` v1 vs v2 (`xdata = pkgtype=pkg|split|debug|src`),
+    validates all required scalars (`pkgname`, `pkgbase`, `pkgver`, `pkgdesc`,
+    `url`, `builddate`, `packager`, `size`, `arch`), rejects duplicate scalars
+    and unknown keys, validates all repeatable fields (`depend`, `optdepend`,
+    `makedepend`, `checkdepend`, `conflict`, `provides`, `replaces`, `backup`,
+    `license`, `group`, `xdata`), and normalizes `pkgdesc` whitespace.
+  - Full `.BUILDINFO` v1 & v2 parser (`format = 1|2`, 64-hex `pkgbuild_sha256sum`,
+    absolute `builddir`/`startdir`, `buildtool`, `buildtoolver`, `buildenv`,
+    `options`, `installed`) and canonical `PkgInfoWriter` / `BuildInfoWriter`.
+- **`.SRCINFO` Streaming, Split Packages & Architecture Overrides (`srcinfo.blood`):**
+  - Zero-allocation `SrcInfoLineIter` and `scan_srcinfo_summary`
+    (`@budget(max_heap_allocs: 0)`).
+  - Full `pkgbase` + 1..N `pkgname` DOM supporting architecture-specific keys
+    (`depends_x86_64`, `source_aarch64`, `sha256sums_x86_64_v3`, etc.),
+    split-package inheritance, explicit overrides, empty-value clears (`\tdepends =`),
+    `SrcInfo.resolve_package(name, arch)`, and canonical `SrcInfoWriter`.
+- **Package Relations, Optional Dependencies, Sonames & Architectures (`relations.blood`):**
+  - Zero-alloc views and owned types for `PackageRelation`, `VersionRequirement`
+    (`is_satisfied_by`, `is_intersection`), `OptionalDependency` (with official `:`
+    epoch-vs-description disambiguation), `SonameV1` (`libfoo.so`, `libfoo.so=2-64`,
+    `libfoo.so=libfoo.so-64`), `SonameV2` (`lib:libfoo.so.2`), `RelationOrSoname`,
+    and `Architecture` (`any`, `x86_64`, `aarch64`, `x86_64_v3`, `riscv64`, etc.).
+
+## Design Highlights
+
+- **Pure & freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, **0
+  external dependencies** (`std` only) — compiles identically on native LLVM,
+  BIR VM, and freestanding `wasm32-unknown-unknown` (`0` host imports).
+- **Proven zero-allocation hot paths:** `parse_version_view`,
+  `parse_full_version_view`, `vercmp_pkgver_bytes`, `vercmp_views`, `vercmp_str`,
+  `format_version_into`, `parse_relation_view`, `PackageRelationView.satisfied_by`,
+  `parse_optdepend_view_span`, `parse_relation_or_soname_view_span`,
+  `PkgInfoLineIter`, `scan_pkginfo_summary`, `fold_pkginfo_stream`,
+  `fold_pkginfo_bundle_counted`, and `scan_srcinfo_summary` all pass
+  `@budget(max_heap_allocs: 0)` verification in the Blood BIR VM.
+- **Property-tested & fuzz-hardened:** 52 tests covering official `pacman` /
+  `alpm-types` `vercmp` chains, `.PKGINFO` v1/v2, `.BUILDINFO` v1/v2, `.SRCINFO`
+  split packages & architecture overrides, canonical writer round-trips,
+  differential FNV-1a streaming-vs-owned verification, `std.Tape` total-order
+  axioms & round-trip properties, and arbitrary-byte zero-trap fuzzing.
+
+## Installation
+
+Add `alpm_pkg` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_arch_tool"
+    src: "."
+    deps: [
+        Dep { name: "alpm_pkg", git: "https://github.com/Blood-Libs/alpm-pkg", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Zero-Allocation Official `vercmp` (`@budget(max_heap_allocs: 0)`)
+
+```blood
+assert alpm_pkg.vercmp_str("1.0a", "1.0b")? == .Less
+assert alpm_pkg.vercmp_str("1.0beta", "1.0rc")? == .Less
+assert alpm_pkg.vercmp_str("1.0rc", "1.0")? == .Less
+assert alpm_pkg.vercmp_str("1.0", "1.0.a")? == .Less
+assert alpm_pkg.vercmp_str("1.0-1.2", "1.0-1.10")? == .Less
+assert alpm_pkg.vercmp_str("01.00-1", "1.0-1")? == .Equal
+assert alpm_pkg.vercmp_str("1.0-1", "1:0.1-1")? == .Less
+
+let v: alpm_pkg.AlpmVersionView = alpm_pkg.parse_full_version_view("1:2.4.0rc1-1.2")?
+assert v.epoch() == .Some(1u64)
+assert v.pkgrel_major_val == 1u64
+assert v.pkgrel_minor_val == 2u64
+```
+
+### `.PKGINFO` v2 Parsing, Streaming & `.SRCINFO` Split Packages
+
+```blood
+let raw: str = """
+# Generated by makepkg 7.0.0
+pkgname = example-cli
+pkgbase = example
+xdata = pkgtype=split
+pkgver = 1:2.4.0-1.2
+pkgdesc = Fast Arch Linux metadata utility
+url = https://example.org/packages/example-cli
+builddate = 1735689600
+packager = Arch Release Bot <builder@example.org>
+size = 262144
+arch = x86_64
+license = Apache-2.0
+depend = glibc>=2.39
+depend = libssl.so=3-64
+optdepend = jq: structured JSON inspection
+"""
+
+let pkg: alpm_pkg.PkgInfo = alpm_pkg.PkgInfo.parse_str(raw)?
+assert pkg.is_v2()
+assert pkg.pkg_type() == .Some(.Split)
+
+// Zero-allocation streaming scan over raw bytes:
+let summary: alpm_pkg.PkgInfoSummary = alpm_pkg.scan_pkginfo_summary(raw)?
+assert summary.schema == .V2
+assert summary.depend_count == 2u64
+```
+
+## Parity & Coverage vs Upstream ALPM Crates
+
+| Capability | Official ALPM Crates (`alpm-types 0.14` / `alpm-pkginfo 0.7` / `alpm-srcinfo 0.7` / `alpm-buildinfo 0.6`) | `alpm_pkg` `v0.1.0` |
+|---|---|---|
+| `[epoch:]pkgver[-pkgrel]` parsing & validation | `winnow` parsers (`Version`, `FullVersion`, `PackageRelease`) | Strict zero-alloc `AlpmVersionView` (48B `@derive(Copy)`) + owned `AlpmVersion` |
+| `alpm_pkg_vercmp` (`vercmp`) comparison | `VersionSegments` + `usize::from_str` (panics > `u32::MAX` on `wasm32`) | Zero-alloc arbitrary-length digit scan (0 overflow on 40+ digits & `wasm32`) |
+| `PackageRelation`, `VersionRequirement` (`is_satisfied_by`, `is_intersection`) | Yes (`alpm-types`) | Yes (both zero-alloc view and owned) |
+| `OptionalDependency` (`:` epoch vs description disambiguation) | Yes (`alpm-types`) | Yes (zero-alloc view and owned) |
+| `SonameV1`, `SonameV2`, `RelationOrSoname`, `Architecture` | Yes (`alpm-types`) | Yes (zero-alloc views and owned) |
+| `.PKGINFO` v1 & v2 parser + canonical writer | `alpm-pkginfo` (`serde` + `custom_ini`) | Zero-alloc SIMD streaming + owned `PkgInfo` + `PkgInfoWriter` |
+| `.BUILDINFO` v1 & v2 parser + canonical writer | `alpm-buildinfo` (`serde` + `custom_ini`) | Owned `BuildInfo` (v1/v2) + `BuildInfoWriter` |
+| `.SRCINFO` split packages + `_<arch>` overrides + inheritance | `alpm-srcinfo` (`SourceInfoV1`, `MergedPackage`) | Zero-alloc `scan_srcinfo_summary` + owned `SrcInfo` + `resolve_package` + `SrcInfoWriter` |
+| Zero-alloc streaming (`@budget(max_heap_allocs: 0)`) | No (`BTreeMap` / `HashMap` / `String` / `Vec` per file) | Yes (all views, `vercmp`, `PkgInfoLineIter`, `scan_pkginfo_summary`, `fold_pkginfo_stream`, `fold_pkginfo_bundle_counted`, `scan_srcinfo_summary`) |
+
+## Known Limitations
+
+- `alpm_pkg` is intentionally **sans-I/O** (`caps: []`, `0 unsafe`): reading
+  compressed `.pkg.tar.zst` archives, verifying OpenPGP signatures, and running
+  `makepkg` / `PKGBUILD` shell scripts are left to the host application.
+- `license` values are preserved verbatim without embedding the full SPDX
+  license-list table (~600 identifiers) to keep binary and `wasm32` footprint
+  minimal.
+- `url` validation enforces RFC 3986 ASCII scheme + non-whitespace characters
+  without performing IDNA Punycode normalization.
+- `.MTREE` and sync repository database (`desc`/`files`) formats are outside
+  `v0.1.0` scope.
+
+## Credits & License
+
+Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
+See [`NOTICE.md`](NOTICE.md) for upstream attribution (Arch Linux ALPM Rust
+crates and `libalpm`/`pacman`).
