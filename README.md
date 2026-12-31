@@ -167,6 +167,27 @@ assert summary.depend_count == 2u64
 - `.MTREE` and sync repository database (`desc`/`files`) formats are outside
   `v0.1.0` scope.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `alpm-pkginfo` 0.7.0 + `alpm-types` 0.13.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`1016522871050767866`), ABBA interleaving, and `5×` liveness gates. Full harness and all 270 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 262-alpm-pkg Benchmark Workload (Arch Linux `.PKGINFO` v1/v2 Parsing & `vercmp` Comparison)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.266 ms/call | 6.792 ms/call | **Blood 25.57× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1900 KiB | 3328 KiB | -43% |
+| **Native ELF binary** (stripped release) | 178.7 KiB | 1236.5 KiB | -86% |
+| **Release build time** (cold) | 2.6s | 21.5s | 8.3× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.372 ms/call | 14.017 ms/call | **Blood 37.69× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 46.7 KiB / **15.9 KiB** | 843.0 KiB / 291.8 KiB | -95% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 28.1 KiB / **12.8 KiB** | 595.1 KiB / 247.7 KiB | -95% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=52 executed=52 passed=52 failed=0 skipped=0 refused=0` (1.03s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 25.57× faster natively** (`0.266 ms` vs `6.792 ms`) and **Blood is 37.69× faster in WASM32** (-95% `Oz` gz), with `0 unsafe`, `caps: []`, -86% native ELF, and -43% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
